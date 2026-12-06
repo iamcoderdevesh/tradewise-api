@@ -1,0 +1,196 @@
+# Tradewise — Project Context & Session Handover
+
+**Last Updated:** 2026-12-06
+
+---
+
+## 1. Project Overview
+
+- **Application:** Tradewise — a paper-trading platform inspired by Zerodha Kite.
+- **Frontend:** Flutter (mobile application).
+- **Backend:** Laravel 13 (PHP 8.4+), REST API under `/api/v1`.
+- **Database:** MySQL 8.0+.
+- **Authentication:** Laravel Sanctum token-based API (Bearer tokens).
+- **Scope:** Paper-trading only — no real brokerage execution, real-money transfers, or production brokerage integrations.
+- **MVP Asset Classes:** Stocks / Equities, Cryptocurrencies.
+- **MVP Order Types:** MARKET only (LIMIT, STOP_LOSS, STOP_LOSS_MARKET deferred).
+- **Architecture:** Modular monolith with domain-oriented organization.
+
+---
+
+## 2. Architecture & Technology Decisions
+
+| Decision | Detail |
+|---|---|
+| **Architecture** | Modular monolith; logical domains (Auth, Markets, Instruments, Orders, Trading Engine, Trades, Positions, Funds, Transactions, Reports, Watchlists). |
+| **API Structure** | Versioned REST at `/api/v1`; Sanctum Bearer tokens; Form Requests for validation; API Resources for responses. |
+| **Financial Calculations** | Decimal-safe only (`brick/math` or equivalent); **never** PHP `float`/`double`. |
+| **Currency Handling** | `VARCHAR(10)` currency codes (supports ISO 4217 + digital symbols: INR, USD, USDT, BTC, etc.). No implicit FX conversion. |
+| **Monetary Storage** | `DECIMAL(28,10)` for all prices, quantities, notional, P&L, ledger amounts, fees. |
+| **FK Policy** | All financial history FKs use `ON DELETE RESTRICT`; parent entities deactivated via status flags. |
+| **Idempotency** | Client UUID v4 in `Idempotency-Key` header, scoped to `trading_account_id`; SHA-256 payload hash; no TTL in MVP. |
+| **Quote Validation** | Server-side only; freshness threshold per market (`markets.quote_freshness_threshold_seconds`, default 5s); BUY=Ask, SELL=Bid; no fallback to LTP. |
+| **Concurrency** | Row-level locks (`FOR UPDATE`) on `account_balances` (buy) and `positions` (sell); lock ordering: balances → positions. |
+| **Seeders** | Reference data via seeders (`asset_classes`, `exchanges`, `markets`, `market_data_providers`); exact records not yet approved. |
+
+---
+
+## 3. Approved Business & Trading Rules (MVP)
+
+### Order Lifecycle & Types
+- **MARKET orders only** — instant simulated execution (all-or-nothing).
+- States: `pending` → `filled` / `rejected` directly (no `open` state). `cancelled` via separate endpoint before execution.
+- Idempotent creation: same key + same payload → 200 (return original); same key + different payload → 409.
+
+### Execution Rules
+- Quote fetch & validation **outside** DB transaction.
+- Atomic execution transaction: lock → revalidate → reserve (buy) → create trade → update order → update position → settle reservation → insert ledger → commit.
+- On failure: full rollback; `orders` row stays `pending` for retry.
+- Stale/invalid quote on retry → `rejected` inside transaction.
+
+### Balance & Ledger
+- **Multi-currency balances** per trading account (`account_balances`: available + reserved).
+- **Append-only ledger** (`account_transactions`): signed `delta`, running `balance_after`, deterministic `posting_key` for DB-enforced idempotency.
+- BUY orders: reservation → settlement debit.
+- SELL orders: no reservation; position quantity validated via `positions` lock.
+- Fees: **MVP = Zero** (`trades.fees = 0`); no fee config JSON.
+
+### Position Calculations
+- **Unified `positions` table** (intraday + delivery); separate `holdings` deferred.
+- **Weighted-average cost (moving average):**
+  - Buy: `new_avg = ((old_qty × old_avg) + (buy_qty × buy_price)) / (old_qty + buy_qty)`
+  - Sell: `realized_pnl += (sell_price - avg_entry_price) × sell_qty`; `net_qty -= sell_qty`
+- **No short selling** — sell qty validated ≤ `net_quantity`.
+- Unrealized P&L: `(last_price - avg_entry_price) × net_qty`.
+
+### Decimal Precision & Currency
+- `DECIMAL(28,10)` single authoritative representation for quantities (cap: `price_precision ≤ 10`, `quantity_precision ≤ 10`).
+- Instrument-level `tick_size`, `quantity_step`, `min_order_quantity` govern validation/rounding.
+- Currency codes `VARCHAR(10)` (INR, USDT initial; USDT required if crypto markets use USDT quote).
+
+### Idempotency
+- Orders: `orders.idempotency_key` + `request_payload_hash` (unique per `trading_account_id`).
+- Ledger: `account_transactions.posting_key` unique per `(trading_account_id, currency, posting_key)`.
+- Reservations: one per order (`balance_reservations.order_id` unique).
+
+### Other MVP Constraints
+- No market sessions/holidays enforcement (tables deferred); quote freshness threshold handles staleness.
+- No partial fills.
+- No slippage simulation.
+- No cross-currency FX conversion.
+- Initial virtual balance via `PAPER_TRADING_INITIAL_BALANCE` env, provisioned as ledger `deposit`.
+
+---
+
+## 4. Database Status
+
+### 13 New Tables (All Executed & Verified)
+| # | Table | Purpose |
+|---|---|---|
+| 1 | `asset_classes` | Reference: stock, crypto |
+| 2 | `exchanges` | Reference: NSE, BSE (proposed, subject to provider support) |
+| 3 | `markets` | Market definitions (EQ, SPOT, etc.) with quote freshness threshold |
+| 4 | `market_data_providers` | Provider config & capabilities (generic, asset-class-agnostic) |
+| 5 | `trading_accounts` | User's paper-trading account (1:1 MVP via unique `user_id`) |
+| 6 | `account_balances` | Multi-currency available/reserved balances |
+| 7 | `instruments` | Tradable instrument master with precision/tick config |
+| 8 | `provider_instrument_mappings` | Internal → provider symbol mapping (dual unique constraints) |
+| 9 | `orders` | Order placement & lifecycle (MARKET only, idempotency keys) |
+| 10 | `trades` | Execution records with configuration snapshots |
+| 11 | `positions` | Unified portfolio positions (net qty, avg entry, realized/unrealized P&L) |
+| 12 | `account_transactions` | Append-only ledger with signed deltas & running balance |
+| 13 | `balance_reservations` | Fund locking for BUY orders |
+
+### Existing Table (Unmodified)
+- `users` (Laravel default migration)
+
+### Verification
+- All 13 migrations executed successfully.
+- Full schema verification via `verify_schema.php` reported **passed** (all tables created with correct columns, indexes, FKs, constraints).
+- **Index-name correction:** `account_transactions` uses composite unique `account_transactions_posting_key_unique` on `(trading_account_id, currency, posting_key)` — matches design spec.
+
+---
+
+## 5. Completed Work
+
+- Architecture and database design finalized (documented in `docs/PROJECT_CONTEXT.md`, `docs/DATABASE_DESIGN.md`, `docs/TRADING_ENGINE.md`).
+- Laravel Sanctum installed and configured.
+- Project documentation established as authoritative reference.
+- All 13 MVP migrations generated and executed.
+
+---
+
+## 6. Current Project Stage
+
+**Foundational Reference-Data Seeder Planning**
+
+Four initial seeder candidates identified (exact records **NOT YET APPROVED**):
+1. `asset_classes` — e.g., `stock`, `crypto`
+2. `exchanges` — proposed NSE, BSE (subject to provider support)
+3. `markets` — e.g., `EQ` (NSE), `SPOT` (crypto); quote freshness thresholds
+4. `market_data_providers` — at least one stock provider, one crypto provider (provider selection pending)
+
+**Status:** No seeder code generated or executed. Awaiting seed-data approval before generation.
+
+---
+
+## 7. Pending Work (Next Stages)
+
+| Stage | Description |
+|---|---|
+| **Seed Data** | Approve exact reference records → generate seeders → execute & verify. |
+| **Eloquent Models** | Create models & relationships for all 13 tables. |
+| **Auth APIs** | Registration, login, token management, user profile. |
+| **Market/Instrument APIs** | CRUD for exchanges, markets, instruments, provider mappings. |
+| **Market Data Integration** | Provider abstraction, quote fetching, freshness validation. |
+| **Watchlists** | User watchlist CRUD (deferred from MVP core). |
+| **Order Management** | Order placement (idempotent), validation, status, cancellation. |
+| **Trading Engine** | Atomic MARKET execution, balance reservation, trade generation, position updates, ledger. |
+| **Portfolio & Funds** | Balance queries, position valuation, P&L, account transactions. |
+| **Reports & Analytics** | Trade history, portfolio performance, realized/unrealized P&L. |
+
+---
+
+## 8. Critical Development Rules
+
+- **Do not change** existing approved decisions without explicit user approval.
+- **Documentation is source of truth** — `docs/PROJECT_CONTEXT.md`, `docs/DATABASE_DESIGN.md`, `docs/TRADING_ENGINE.md` are authoritative.
+- **Never invent** business rules, financial calculations, provider configs, or seed records.
+- **Do not modify migrations** after execution without explicit approval.
+- **Never execute destructive DB commands** without explicit approval.
+- **Distinguish code generation approval from execution approval** — separate steps.
+- **Keep tasks narrowly scoped** — avoid unnecessary full-project audits.
+- **Report undocumented decisions as UNDECIDED** — do not assume.
+- **No real-money trading** — paper trading only unless explicitly approved.
+
+---
+
+## 9. Canonical Documentation
+
+The following files remain the **authoritative source** for architecture, business rules, and database design:
+
+| File | Purpose |
+|---|---|
+| `docs/PROJECT_CONTEXT.md` | Product requirements, scope, modules, architecture, confirmed MVP decisions. |
+| `docs/DATABASE_DESIGN.md` | Database conventions, entities, relationships, full schema, financial data standards, position accounting formulas, FK policies. |
+| `docs/TRADING_ENGINE.md` | Trading rules, order execution, funds management, position calculations, fees, atomicity, concurrency, idempotency, testing requirements. |
+| `README.md` | Project setup and development instructions. |
+
+**`TRADEWISE_CONTEXT.md`** (this file) is a **navigation & handover summary** — not a replacement for detailed documentation. It captures session state, completed work, and pending items for continuity across Claude Code sessions.
+
+---
+
+## 10. Undecided / Open Items (UNDECIDED)
+
+| Item | Status |
+|---|---|
+| Exact seed records for `asset_classes`, `exchanges`, `markets`, `market_data_providers` | **UNDECIDED** — awaiting user approval. |
+| Specific market-data provider selection (stock & crypto) | **UNDECIDED** — provider evaluation pending. |
+| Crypto exchange reference data | **UNDECIDED** — pending provider selection. |
+| Initial virtual balance amount (`PAPER_TRADING_INITIAL_BALANCE`) | **UNDECIDED** — env var exists, value not set. |
+| `user_profiles` table implementation timing | **UNDECIDED** — deferred per DATABASE_DESIGN.md. |
+| Future fee framework design | **UNDECIDED** — deferred post-MVP. |
+
+---
+
+*End of TRADEWISE_CONTEXT.md*
