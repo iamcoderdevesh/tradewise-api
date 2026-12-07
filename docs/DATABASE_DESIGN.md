@@ -403,6 +403,12 @@ The following tables define the proposed physical schema structure for the initi
 | created_at | timestamp | |
 | updated_at | timestamp | |
 
+**Seeded Records (Executed & Verified):**
+| code | name | country | timezone | is_active |
+|---|---|---|---|---|
+| NSE | National Stock Exchange of India | IN | Asia/Kolkata | **false** (pending provider support) |
+| BSE | BSE Limited | IN | Asia/Kolkata | **false** (pending provider support) |
+
 #### `markets`
 | Column | Type | Constraints |
 |---|---|---|
@@ -416,6 +422,14 @@ The following tables define the proposed physical schema structure for the initi
 | created_at | timestamp | |
 | updated_at | timestamp | |
 | **Unique** | (exchange_id, asset_class_id, code) | |
+
+**Seeded Records (Executed & Verified):**
+| exchange_id | asset_class_id | code | name | quote_freshness_threshold_seconds | is_active |
+|---|---|---|---|---|---|
+| NSE (1) | stock (1) | EQ | Equity Market | 5 | **false** (pending provider support) |
+| BSE (2) | stock (1) | EQ | Equity Market | 5 | **false** (pending provider support) |
+
+> **Note:** Crypto exchange/market records are **deferred** pending provider selection. No `SPOT` markets seeded.
 
 #### `instruments`
 | Column | Type | Constraints |
@@ -466,6 +480,8 @@ The following tables define the proposed physical schema structure for the initi
 | is_active | boolean | Not Null, Default true |
 | created_at | timestamp | |
 | updated_at | timestamp | |
+
+**Seeded Records:** **Zero rows seeded.** Provider selection remains pending — no stock or crypto provider records inserted.
 
 #### `trading_configurations` (Deferred — Post-MVP)
 

@@ -666,7 +666,7 @@ The following decisions are **confirmed** and reflected in the schema and engine
 1. **Initial stock exchanges**: NSE, BSE proposed (subject to provider support) — reference data in `exchanges` table.
 2. **Initial crypto exchange**: Pending provider selection — schema is provider-independent.
 3. **Market-data providers**: Generic `market_data_providers` and `provider_instrument_mappings` in MVP; specific providers are external integration decisions.
-4. **Execution price methodology**: Server-side quote, BUY=Ask (fallback LTP), SELL=Bid (fallback LTP), freshness validated against `markets.quote_freshness_threshold_seconds` (default 5s).
+4. **Execution price methodology**: Server-side quote, BUY=Ask, SELL=Bid, freshness validated against `markets.quote_freshness_threshold_seconds` (default 5s). No fallback to LTP.
 5. **Market-order execution**: Simulated instant execution, all-or-nothing, atomic transaction with lock ordering (balances → positions).
 6. **Limit-order matching**: Deferred.
 7. **Partial-fill support**: MVP = No (all-or-nothing).

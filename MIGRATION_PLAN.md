@@ -671,8 +671,38 @@ No remaining ambiguity blocks schema approval. All 13 migrations are fully defin
 ---
 
 **Next Steps After Approval:**
-1. Generate 13 migrations in batch order
+1. ~~Generate 13 migrations in batch order~~ ✅ **Completed**
 2. Create models with relationships (derived exchange/asset_class via Market)
 3. Add enum casts for status fields
-4. Create seeders for reference data (asset_classes, exchanges, markets)
+4. ~~Create seeders for reference data (asset_classes, exchanges, markets)~~ ✅ **Completed & Executed**
 5. Implement order placement + MARKET execution flow
+
+---
+
+## Reference Data Seeding Milestone (2026-12-07) — **COMPLETED**
+
+### Seeders Created & Executed
+
+| Seeder | Status | Records | Notes |
+|---|---|---|---|
+| `AssetClassSeeder` | ✅ Executed | 2 | `stock`, `crypto` — both `is_active = true` |
+| `ExchangeSeeder` | ✅ Executed | 2 | `NSE`, `BSE` — both `is_active = false` (pending provider support) |
+| `MarketSeeder` | ✅ Executed | 2 | `NSE+stock+EQ`, `BSE+stock+EQ` — both `is_active = false`, freshness 5s |
+
+### Registration
+- All three seeders registered in `DatabaseSeeder` in dependency order:
+  1. `AssetClassSeeder`
+  2. `ExchangeSeeder`
+  3. `MarketSeeder`
+
+### Implementation Details
+- Idempotent seeding using explicit `first()` + `update`/`insert` pattern
+- Correct timestamp handling: `created_at` set only on insert, `updated_at` refreshed on both insert and update
+- FK resolution by stable codes (`code` columns), not numeric IDs
+- No provider records seeded — provider selection pending
+
+### Verified Database State
+- `asset_classes`: 2 rows (stock, crypto)
+- `exchanges`: 2 rows (NSE, BSE) — inactive
+- `markets`: 2 rows (EQ for NSE, EQ for BSE) — inactive
+- `market_data_providers`: 0 rows — empty

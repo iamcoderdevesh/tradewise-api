@@ -1,6 +1,6 @@
 # Tradewise — Project Context & Session Handover
 
-**Last Updated:** 2026-12-06
+**Last Updated:** 2026-12-07
 
 ---
 
@@ -31,7 +31,7 @@
 | **Idempotency** | Client UUID v4 in `Idempotency-Key` header, scoped to `trading_account_id`; SHA-256 payload hash; no TTL in MVP. |
 | **Quote Validation** | Server-side only; freshness threshold per market (`markets.quote_freshness_threshold_seconds`, default 5s); BUY=Ask, SELL=Bid; no fallback to LTP. |
 | **Concurrency** | Row-level locks (`FOR UPDATE`) on `account_balances` (buy) and `positions` (sell); lock ordering: balances → positions. |
-| **Seeders** | Reference data via seeders (`asset_classes`, `exchanges`, `markets`, `market_data_providers`); exact records not yet approved. |
+| **Seeders** | Reference data via seeders (`asset_classes`, `exchanges`, `markets`, `market_data_providers`); **3 executed** (asset_classes, exchanges, markets). Provider seeders pending provider selection. |
 
 ---
 
@@ -104,6 +104,14 @@
 ### Existing Table (Unmodified)
 - `users` (Laravel default migration)
 
+### Reference Data Status (Executed & Verified)
+| Table | Rows | Status | Notes |
+|---|---|---|---|
+| `asset_classes` | 2 | **Seeded** | `stock`, `crypto` — both active |
+| `exchanges` | 2 | **Seeded** | `NSE`, `BSE` — **inactive** (pending provider support) |
+| `markets` | 2 | **Seeded** | `NSE+stock+EQ`, `BSE+stock+EQ` — **inactive**, freshness threshold 5s |
+| `market_data_providers` | 0 | **Empty** | Provider selection pending |
+
 ### Verification
 - All 13 migrations executed successfully.
 - Full schema verification via `verify_schema.php` reported **passed** (all tables created with correct columns, indexes, FKs, constraints).
@@ -117,20 +125,26 @@
 - Laravel Sanctum installed and configured.
 - Project documentation established as authoritative reference.
 - All 13 MVP migrations generated and executed.
+- Reference data seeders created and executed: `AssetClassSeeder`, `ExchangeSeeder`, `MarketSeeder`.
+- `AssetClassSeeder`: 2 records (`stock`, `crypto`).
+- `ExchangeSeeder`: 2 records (`NSE`, `BSE`) — **inactive**.
+- `MarketSeeder`: 2 records (`NSE+stock+EQ`, `BSE+stock+EQ`) — **inactive**, freshness threshold 5s.
+- Seeders registered in `DatabaseSeeder` in dependency order.
+- Seeders use idempotent logic preserving `created_at` while refreshing `updated_at`.
 
 ---
 
 ## 6. Current Project Stage
 
-**Foundational Reference-Data Seeder Planning**
+**Reference Data Seeded — Next: Eloquent Models & Auth APIs**
 
-Four initial seeder candidates identified (exact records **NOT YET APPROVED**):
-1. `asset_classes` — e.g., `stock`, `crypto`
-2. `exchanges` — proposed NSE, BSE (subject to provider support)
-3. `markets` — e.g., `EQ` (NSE), `SPOT` (crypto); quote freshness thresholds
-4. `market_data_providers` — at least one stock provider, one crypto provider (provider selection pending)
+Reference data seeders completed and executed:
+1. ✅ `asset_classes` — `stock`, `crypto` (active)
+2. ✅ `exchanges` — `NSE`, `BSE` (**inactive**, pending provider support)
+3. ✅ `markets` — `NSE+stock+EQ`, `BSE+stock+EQ` (**inactive**, freshness 5s)
+4. ⏳ `market_data_providers` — **deferred** (provider selection pending)
 
-**Status:** No seeder code generated or executed. Awaiting seed-data approval before generation.
+**Status:** 3 seeders generated, executed, and verified. Crypto exchange/market setup and market-data provider selection remain deferred.
 
 ---
 
@@ -138,7 +152,6 @@ Four initial seeder candidates identified (exact records **NOT YET APPROVED**):
 
 | Stage | Description |
 |---|---|
-| **Seed Data** | Approve exact reference records → generate seeders → execute & verify. |
 | **Eloquent Models** | Create models & relationships for all 13 tables. |
 | **Auth APIs** | Registration, login, token management, user profile. |
 | **Market/Instrument APIs** | CRUD for exchanges, markets, instruments, provider mappings. |
@@ -184,7 +197,6 @@ The following files remain the **authoritative source** for architecture, busine
 
 | Item | Status |
 |---|---|
-| Exact seed records for `asset_classes`, `exchanges`, `markets`, `market_data_providers` | **UNDECIDED** — awaiting user approval. |
 | Specific market-data provider selection (stock & crypto) | **UNDECIDED** — provider evaluation pending. |
 | Crypto exchange reference data | **UNDECIDED** — pending provider selection. |
 | Initial virtual balance amount (`PAPER_TRADING_INITIAL_BALANCE`) | **UNDECIDED** — env var exists, value not set. |

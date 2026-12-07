@@ -15,6 +15,13 @@ class DatabaseSeeder extends Seeder
      */
     public function run(): void
     {
+        // Reference data seeders (must run in order due to FK dependencies)
+        $this->call([
+            AssetClassSeeder::class,
+            ExchangeSeeder::class,
+            MarketSeeder::class,
+        ]);
+
         // User::factory(10)->create();
 
         User::factory()->create([
