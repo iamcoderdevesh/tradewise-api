@@ -1,6 +1,6 @@
 # Tradewise — Project Context & Session Handover
 
-**Last Updated:** 2026-12-07
+**Last Updated:** 2026-12-08 (Auth APIs standardized with response format, token expiration, IST timestamps)
 
 ---
 
@@ -131,12 +131,32 @@
 - `MarketSeeder`: 2 records (`NSE+stock+EQ`, `BSE+stock+EQ`) — **inactive**, freshness threshold 5s.
 - Seeders registered in `DatabaseSeeder` in dependency order.
 - Seeders use idempotent logic preserving `created_at` while refreshing `updated_at`.
+- **Authentication APIs implemented and tested (2026-12-07):**
+  - `POST /api/v1/register` — user registration, returns Bearer token
+  - `POST /api/v1/login` — user login, returns Bearer token
+  - `POST /api/v1/logout` — revokes current token
+  - `GET /api/v1/me` — returns authenticated user
+  - `PATCH /api/v1/me` — updates name and email
+  - Rate limiting: 3 req/min (register), 5 req/min (login) by IP
+  - User model: added `HasApiTokens` trait for Sanctum
+  - Tests: 15 feature tests covering all endpoints, validation, auth, rate limiting — **all passing**
+
+- **Auth API Standardization & Enhancements (2026-12-08):**
+  - Standardized JSON response envelope: `{status, message, data, errors?}` for all API endpoints
+  - Centralized exception handling in `bootstrap/app.php`: auth, validation, rate-limit, not-found, server errors
+  - Removed nested `user` key from register/login/profile responses; user fields + token fields returned directly in `data`
+  - Sanctum token expiration set to 24 hours (1440 min) via `config/sanctum.php`
+  - Register/login responses include `expires_at` (ISO 8601 in IST) and `expires_in` (seconds)
+  - API timestamps serialized in Asia/Kolkata (IST) with `+05:30` offset using global `format_ist()` helper
+  - Unauthenticated API requests return JSON 401 `{status:false, message:"Unauthenticated.", data:null}` — no redirect
+  - Deleted `UserResource` (no longer used)
+  - Tests: 23 AuthApiTest + 15 AuthTest = 38 auth tests passing; 40 total tests passing
 
 ---
 
 ## 6. Current Project Stage
 
-**Reference Data Seeded — Next: Eloquent Models & Auth APIs**
+**Auth APIs Standardized — Next: Eloquent Models & Market/Instrument APIs**
 
 Reference data seeders completed and executed:
 1. ✅ `asset_classes` — `stock`, `crypto` (active)
@@ -144,7 +164,15 @@ Reference data seeders completed and executed:
 3. ✅ `markets` — `NSE+stock+EQ`, `BSE+stock+EQ` (**inactive**, freshness 5s)
 4. ⏳ `market_data_providers` — **deferred** (provider selection pending)
 
-**Status:** 3 seeders generated, executed, and verified. Crypto exchange/market setup and market-data provider selection remain deferred.
+Auth APIs completed & standardized:
+1. ✅ `POST /api/v1/register` — user registration, returns Bearer token with 24h expiration
+2. ✅ `POST /api/v1/login` — user login, returns Bearer token with 24h expiration
+3. ✅ `POST /api/v1/logout` — revokes current token
+4. ✅ `GET /api/v1/me` — returns authenticated user
+5. ✅ `PATCH /api/v1/me` — updates name and email
+6. ✅ Standardized response envelope, token expiration, IST timestamps, unauthenticated JSON 401
+
+**Status:** 3 seeders + 5 auth endpoints + standardization layer generated, executed, and tested (40 tests passing). Crypto exchange/market setup and market-data provider selection remain deferred.
 
 ---
 
@@ -153,7 +181,6 @@ Reference data seeders completed and executed:
 | Stage | Description |
 |---|---|
 | **Eloquent Models** | Create models & relationships for all 13 tables. |
-| **Auth APIs** | Registration, login, token management, user profile. |
 | **Market/Instrument APIs** | CRUD for exchanges, markets, instruments, provider mappings. |
 | **Market Data Integration** | Provider abstraction, quote fetching, freshness validation. |
 | **Watchlists** | User watchlist CRUD (deferred from MVP core). |

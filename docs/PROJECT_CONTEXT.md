@@ -296,13 +296,30 @@ Avoid unnecessary microservices and distributed-system complexity.
 - MySQL database connection configured.
 - Laravel Sanctum installed.
 - Laravel Boost installed.
+- **Authentication APIs implemented (2026-12-07):**
+  - `POST /api/v1/register` — user registration with Bearer token response
+  - `POST /api/v1/login` — user login with Bearer token response
+  - `POST /api/v1/logout` — revokes current token
+  - `GET /api/v1/me` — returns authenticated user
+  - `PATCH /api/v1/me` — updates name and email
+  - Rate limiting: register (3/min), login (5/min) by IP
+  - 15 feature tests passing
+
+- **Auth API Standardization & Enhancements (2026-12-08):**
+  - Standardized JSON response envelope: `{status, message, data, errors?}` for all API endpoints
+  - Centralized exception handling in `bootstrap/app.php`: auth, validation, rate-limit, not-found, server errors
+  - Removed nested `user` key from register/login/profile responses; user fields + token fields returned directly in `data`
+  - Sanctum token expiration set to 24 hours (1440 min) via `config/sanctum.php`
+  - Register/login responses include `expires_at` (ISO 8601 in IST) and `expires_in` (seconds)
+  - API timestamps serialized in Asia/Kolkata (IST) with `+05:30` offset using global `format_ist()` helper
+  - Unauthenticated API requests return JSON 401 `{status:false, message:"Unauthenticated.", data:null}` — no redirect
+  - 40 total tests passing (38 auth tests + 2 example tests)
 
 ### Pending
 
 - Finalize backend architecture.
 - Finalize database design.
 - Define trading-engine business rules.
-- Implement authentication APIs.
 - Implement market and instrument management.
 - Implement market-data integrations.
 - Implement watchlists.
