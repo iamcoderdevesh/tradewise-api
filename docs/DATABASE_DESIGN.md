@@ -362,10 +362,12 @@ The following tables define the proposed physical schema structure for the initi
 | id | bigint unsigned | PK |
 | user_id | bigint unsigned | FK → users.id (ON DELETE RESTRICT), Unique (1:1 MVP) |
 | status | enum | Not Null, Default 'active' (active, suspended, closed) |
+| execution_pricing_mode | enum | Not Null, Default 'BID_ASK' (BID_ASK, LAST_TRADED_PRICE) |
 | created_at | timestamp | |
 | updated_at | timestamp | |
 
 > **Note**: No `base_currency` column in MVP. Currency balances managed via `account_balances`. Initial virtual balance provisioned via ledger `deposit` transaction.
+> **Phase 1 Addition**: `execution_pricing_mode` — controls whether MARKET orders execute against bid/ask (default) or last traded price.
 
 #### `account_balances`
 | Column | Type | Constraints |
@@ -408,6 +410,7 @@ The following tables define the proposed physical schema structure for the initi
 |---|---|---|---|---|
 | NSE | National Stock Exchange of India | IN | Asia/Kolkata | **false** (pending provider support) |
 | BSE | BSE Limited | IN | Asia/Kolkata | **false** (pending provider support) |
+| BINANCE | Binance | XX | UTC | **true** |
 
 #### `markets`
 | Column | Type | Constraints |
@@ -426,10 +429,9 @@ The following tables define the proposed physical schema structure for the initi
 **Seeded Records (Executed & Verified):**
 | exchange_id | asset_class_id | code | name | quote_freshness_threshold_seconds | is_active |
 |---|---|---|---|---|---|
-| NSE (1) | stock (1) | EQ | Equity Market | 5 | **false** (pending provider support) |
-| BSE (2) | stock (1) | EQ | Equity Market | 5 | **false** (pending provider support) |
-
-> **Note:** Crypto exchange/market records are **deferred** pending provider selection. No `SPOT` markets seeded.
+| NSE (2) | stock (1) | EQ | Equity Market | 5 | **false** (pending provider support) |
+| BSE (3) | stock (1) | EQ | Equity Market | 5 | **false** (pending provider support) |
+| BINANCE (1) | crypto (2) | SPOT | Crypto Spot | 5 | **true** |
 
 #### `instruments`
 | Column | Type | Constraints |
@@ -448,11 +450,17 @@ The following tables define the proposed physical schema structure for the initi
 | min_order_notional | decimal(28,10) | Nullable |
 | lot_size | decimal(28,10) | Not Null, Default 1 |
 | status | enum | Not Null, Default 'active' (active, suspended, delisted) |
+| is_tradable | boolean | Not Null, Default false |
+| market_min_qty | decimal(28,10) | Nullable |
+| market_max_qty | decimal(28,10) | Nullable |
+| market_step_size | decimal(28,10) | Nullable |
 | created_at | timestamp | |
 | updated_at | timestamp | |
 | **Unique** | (market_id, symbol) | |
 
 **MVP Precision Cap**: `price_precision ≤ 10` AND `quantity_precision ≤ 10` enforced at creation. Values exceeding instrument precision are **rejected** (not silently rounded). Instruments requiring >10dp (e.g., ETH 18dp) are out of MVP scope.
+
+> **Phase 1 Additions**: `is_tradable` (boolean, default false), `market_min_qty`/`market_max_qty`/`market_step_size` (decimal(28,10), nullable) — per-instrument market quantity constraints from provider exchange info.
 
 #### `provider_instrument_mappings`
 | Column | Type | Constraints |
@@ -463,10 +471,15 @@ The following tables define the proposed physical schema structure for the initi
 | provider_symbol | varchar(100) | Not Null (provider-specific identifier) |
 | provider_exchange | varchar(50) | Nullable (provider-specific exchange code) |
 | is_primary | boolean | Not Null, Default false |
+| provider_status | varchar(20) | Nullable |
+| last_synced_at | timestamp | Nullable |
+| sync_status | enum | Not Null, Default 'pending' (pending, synced, failed) |
 | created_at | timestamp | |
 | updated_at | timestamp | |
 | **Unique** | (instrument_id, market_data_provider_id) | One internal instrument → one mapping per provider |
 | **Unique** | (market_data_provider_id, provider_symbol) | One provider symbol → one internal instrument per provider |
+
+> **Phase 1 Additions**: `provider_status` (varchar(20), nullable), `last_synced_at` (timestamp, nullable), `sync_status` (enum: pending/synced/failed, default pending) — provider synchronization tracking.
 
 #### `market_data_providers`
 | Column | Type | Constraints |
@@ -481,7 +494,40 @@ The following tables define the proposed physical schema structure for the initi
 | created_at | timestamp | |
 | updated_at | timestamp | |
 
-**Seeded Records:** **Zero rows seeded.** Provider selection remains pending — no stock or crypto provider records inserted.
+**Seeded Records (Executed & Verified — Phase 1):**
+| code | name | base_url | supported_asset_classes | config | is_active |
+|---|---|---|---|---|---|
+| binance | Binance Market Data | https://api.binance.com | ["crypto"] | {"rest": {"base_path": "/api/v3"}} | true |
+
+> **Note:** Stock market-data provider remains pending — no stock provider records inserted.
+
+#### `market_quotes` (Phase 1 — Latest Quote Cache)
+| Column | Type | Constraints |
+|---|---|---|
+| id | bigint unsigned | PK |
+| instrument_id | bigint unsigned | FK → instruments.id (ON DELETE RESTRICT) |
+| provider_code | varchar(50) | Not Null, Default 'binance' |
+| bid_price | decimal(28,10) | Nullable |
+| bid_quantity | decimal(28,10) | Nullable |
+| ask_price | decimal(28,10) | Nullable |
+| ask_quantity | decimal(28,10) | Nullable |
+| bid_ask_update_id | bigint unsigned | Nullable |
+| bid_ask_receive_time | bigint unsigned | Nullable (provider receive timestamp, ms epoch) |
+| bid_ask_source | varchar(30) | Nullable |
+| last_price | decimal(28,10) | Nullable |
+| last_quantity | decimal(28,10) | Nullable |
+| last_event_time | bigint unsigned | Nullable |
+| last_trade_time | bigint unsigned | Nullable |
+| last_trade_id | bigint unsigned | Nullable |
+| last_receive_time | bigint unsigned | Nullable |
+| last_source | varchar(30) | Nullable |
+| created_at | timestamp | |
+| updated_at | timestamp | |
+| **Unique** | (instrument_id, provider_code) | One latest quote per instrument+provider |
+| **Index** | bid_ask_receive_time | Freshness queries |
+| **Index** | last_receive_time | Freshness queries |
+
+> **Purpose**: Replaceable latest WebSocket quote cache (upsert per instrument+provider). **Not append-only financial history.** Stores both bid/ask book-top and last-trade data from the provider.
 
 #### `trading_configurations` (Deferred — Post-MVP)
 
@@ -706,6 +752,7 @@ The following tables define the proposed physical schema structure for the initi
 | Child Table | FK Column | References | On Delete | Rationale |
 |-------------|-----------|------------|-----------|-----------|
 | `trading_accounts` | `user_id` | `users.id` | **RESTRICT** | Prevent user deletion if accounts exist; deactivate user instead |
+| `market_quotes` | `instrument_id` | `instruments.id` | **RESTRICT** | Preserve quote cache integrity |
 | `account_balances` | `trading_account_id` | `trading_accounts.id` | **RESTRICT** | Preserve balance history |
 | `markets` | `exchange_id` | `exchanges.id` | **RESTRICT** | Reference data integrity |
 | `markets` | `asset_class_id` | `asset_classes.id` | **RESTRICT** | Reference data integrity |

@@ -706,3 +706,49 @@ No remaining ambiguity blocks schema approval. All 13 migrations are fully defin
 - `exchanges`: 2 rows (NSE, BSE) — inactive
 - `markets`: 2 rows (EQ for NSE, EQ for BSE) — inactive
 - `market_data_providers`: 0 rows — empty
+
+---
+
+## Phase 1: Binance Spot Foundation Milestone (2026-12-10) — **COMPLETED**
+
+### Migrations Created & Executed (Batch 2)
+
+| Migration | Table | Columns Added / Table Created |
+|---|---|---|
+| `2026_12_10_110842_add_execution_pricing_mode_to_trading_accounts_table` | `trading_accounts` | `execution_pricing_mode` enum(BID_ASK, LAST_TRADED_PRICE) default 'BID_ASK' |
+| `2026_12_10_110848_add_market_columns_to_instruments_table` | `instruments` | `is_tradable` bool default false, `market_min_qty` decimal(28,10) nullable, `market_max_qty` decimal(28,10) nullable, `market_step_size` decimal(28,10) nullable |
+| `2026_12_10_110859_add_provider_status_to_provider_instrument_mappings_table` | `provider_instrument_mappings` | `provider_status` varchar(20) nullable, `last_synced_at` timestamp nullable, `sync_status` enum(pending/synced/failed) default 'pending' |
+| `2026_12_10_110926_create_market_quotes_table` | `market_quotes` (new) | 19 columns: id, instrument_id (FK RESTRICT), provider_code default 'binance', bid/ask/last price/qty/timestamp fields, created_at/updated_at. Indexes: unique(instrument_id, provider_code), idx(bid_ask_receive_time), idx(last_receive_time) |
+
+### Seeders Created & Executed
+
+| Seeder | Status | Records | Notes |
+|---|---|---|---|
+| `BinanceFoundationSeeder` | ✅ Executed | 3 entities | Binance exchange, Crypto Spot market, Binance market-data provider |
+
+### BinanceFoundationSeeder Details
+- **Exchange**: `BINANCE` / `Binance` / country `XX` / timezone `UTC` / `is_active = true`
+- **Market**: `SPOT` / `Crypto Spot` / exchange_id→Binance / asset_class_id→crypto / `quote_freshness_threshold_seconds = 5` / `is_active = true`
+- **Market Data Provider**: `binance` / `Binance Market Data` / `base_url = https://api.binance.com` / `supported_asset_classes = ["crypto"]` / `config = {"rest": {"base_path": "/api/v3"}}` / `is_active = true`
+- **Idempotent**: Uses upsert-by-unique-code pattern; safe to rerun
+- **Dependencies**: Registered in `DatabaseSeeder` after `MarketSeeder`
+- **NSE/BSE preserved**: Unchanged (inactive, pending stock provider)
+
+### Composer Dependency
+- `ext-bcmath` declared as required platform dependency in `composer.json` (no `composer update` executed per instructions)
+
+### Verified Database State (Post Phase 1)
+- `exchanges`: 3 rows (NSE inactive, BSE inactive, **BINANCE active**)
+- `markets`: 3 rows (NSE EQ inactive, BSE EQ inactive, **BINANCE SPOT active**)
+- `market_data_providers`: 1 row (**binance active**, crypto only)
+- `trading_accounts`: `execution_pricing_mode` column present with default `BID_ASK`
+- `instruments`: 4 new market constraint columns present with correct defaults/nullability
+- `provider_instrument_mappings`: 3 new sync tracking columns present with correct defaults
+- `market_quotes`: Table created with all 19 columns, FK (RESTRICT), unique + 2 indexes
+
+### Remaining for Subsequent Phases
+- Binance REST API integration (instrument sync endpoint)
+- Binance WebSocket integration (quote stream → `market_quotes` upserts)
+- Crypto instrument synchronization (populate `instruments` + `provider_instrument_mappings`)
+- Order execution engine reading from `market_quotes` with `execution_pricing_mode` logic
+- No instruments or provider mappings seeded in Phase 1

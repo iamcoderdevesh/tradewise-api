@@ -117,7 +117,7 @@ The API contract must remain compatible with the Flutter application. Do not cha
 - Use appropriate unique constraints.
 - Use DECIMAL columns for financial values.
 - Never use FLOAT or DOUBLE for monetary values or financially significant calculations.
-- Never perform financial calculations using PHP floating-point arithmetic.
+- Never perform financial calculations using PHP floating-point arithmetic. Use `bcmath` (declared as required platform dependency in `composer.json`) or another decimal-safe library.
 - Use database transactions for operations involving multiple financial records.
 - Use appropriate locking strategies for concurrent financial operations.
 - Avoid destructive migrations unless explicitly approved.

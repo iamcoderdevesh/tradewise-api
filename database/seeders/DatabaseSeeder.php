@@ -20,6 +20,7 @@ class DatabaseSeeder extends Seeder
             AssetClassSeeder::class,
             ExchangeSeeder::class,
             MarketSeeder::class,
+            BinanceFoundationSeeder::class,
         ]);
 
         // User::factory(10)->create();

@@ -347,8 +347,8 @@ Market-data integrations may use external providers, subject to their availabili
 The following decisions are **confirmed** and reflected in the database schema and trading engine specification. No further decisions block MVP implementation.
 
 - **Initial supported stock exchanges**: NSE and BSE proposed, subject to market-data provider support (reference data in `exchanges` table).
-- **Initial supported crypto exchanges**: Pending provider identification — schema is provider-independent; `market_data_providers` and `provider_instrument_mappings` are generic.
-- **Market-data providers**: Selected before instrument seed data; MVP schema supports generic provider configuration.
+- **Initial supported crypto exchanges**: Binance (exchange record seeded; market `SPOT` for Crypto Spot seeded).
+- **Market-data providers**: Binance provider seeded (`code: binance`, base_url `https://api.binance.com`, supports `crypto` asset class, REST config with `/api/v3` base path). Stock market-data provider remains pending.
 - **Supported order types**: **MARKET only** for MVP. LIMIT, STOP_LOSS, STOP_LOSS_MARKET deferred.
 - **Order execution methodology**: Simulated instant market orders (all-or-nothing), atomic transaction with lock ordering.
 - **Partial-fill support**: **MVP = No** (all-or-nothing).
@@ -358,5 +358,16 @@ The following decisions are **confirmed** and reflected in the database schema a
 - **Intraday versus delivery trading behaviour**: Unified `positions` with weighted-average cost. Separate `holdings` deferred.
 - **Market-session and holiday handling**: Deferred (`market_sessions`, `market_holidays` tables deferred). Execution rejects stale/unavailable quotes via `markets.quote_freshness_threshold_seconds` (default 5s).
 - **Supported portfolio accounting methodology**: Weighted-average cost (moving average) — formulas documented in TRADING_ENGINE.md §8.1.
+- **Execution pricing mode**: Per-trading-account `execution_pricing_mode` enum (`BID_ASK` default, `LAST_TRADED_PRICE`) controls MARKET order price selection.
+- **Latest quote cache**: `market_quotes` table stores replaceable latest WebSocket quote per instrument+provider (not append-only history). Indexed on receive times for freshness queries.
 
 All blocking decisions resolved. Schema ready for migration generation.
+
+### Phase 1 (Binance Spot Foundation) — Completed 2026-12-10
+
+- **Migrations executed (batch 2)**: `execution_pricing_mode` on `trading_accounts`; `is_tradable`, `market_min_qty`, `market_max_qty`, `market_step_size` on `instruments`; `provider_status`, `last_synced_at`, `sync_status` on `provider_instrument_mappings`; new `market_quotes` table.
+- **Seeded (executed & verified)**: Binance exchange (`BINANCE`, country `XX`, active), Crypto Spot market (`SPOT` on BINANCE exchange + crypto asset class, 5s freshness, active), Binance market-data provider (`binance`, `https://api.binance.com`, crypto only).
+- **NSE/BSE records preserved** unchanged (inactive, pending stock provider).
+- **Composer**: `ext-bcmath` declared as required platform dependency.
+- **No crypto instruments or provider mappings seeded** — instrument sync is a subsequent phase.
+- **Remaining for later phases**: Binance REST/WebSocket integration, instrument synchronization, quote ingestion into `market_quotes`, order execution against cached quotes.
