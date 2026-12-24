@@ -152,6 +152,17 @@
   - Deleted `UserResource` (no longer used)
   - Tests: 23 AuthApiTest + 15 AuthTest = 38 auth tests passing; 40 total tests passing
 
+- **Phase 2A — Binance REST Integration & Instrument Synchronization (completed 2026-12-24):**
+  - Binance REST client, parser, DTOs, sync service, CLI command, and curated symbol list implemented
+  - Memory-efficient exchangeInfo parsing (~18MB response, stays under 128MB PHP limit)
+  - Curated list of 50 USDT Spot pairs synchronized to `tradewise` MySQL database
+  - 48 instruments created, 2 pre-existing instruments updated (50 total)
+  - 50 provider mappings created/updated, all `sync_status='synced'`
+  - All 50 instruments marked `is_tradable=true`, `status='active'`
+  - Delisted handling: absent symbols marked `NOT_FOUND` (non-definitive), `DELISTED` reserved for manual confirmation
+  - No records deleted or modified in `orders`, `trades`, `positions`, `account_transactions`, `balance_reservations`
+  - All 64 tests passing (360 assertions), no live Binance calls in tests
+
 ---
 
 ## 6. Current Project Stage

@@ -775,7 +775,7 @@ Solution: `BinanceRestClient::parseExchangeInfoStream()` extracts `symbols` arra
 ### CLI Workflow
 
 ```bash
-# 1. List eligible USDT Spot symbols (~542 at implementation time — point-in-time count)
+# 1. List eligible USDT Spot symbols (~541 at implementation time — undated point-in-time count)
 php artisan binance:sync-instruments --list
 
 # 2. Preview sync (no changes) — comma-separated or repeated flags
@@ -796,25 +796,32 @@ php artisan binance:sync-instruments --handle-delisted
 | New eligible symbol | Creates `instruments` + `provider_instrument_mappings` with `is_tradable=true`, `sync_status='synced'` |
 | Existing symbol, changed filters | Updates instrument trading config (tick_size, quantity_step, etc.) if no financial history |
 | Existing instrument with trades/positions | Skips instrument update; only updates mapping metadata (`provider_status`, `last_synced_at`) |
-| Symbol absent from exchangeInfo | Marks `provider_instrument_mappings.provider_status='DELISTED'`; adds to `review_required` list. Does NOT auto-change instrument `status` or `is_tradable`. Manual review required to distinguish delisted vs suspended. |
+| Symbol absent from exchangeInfo | Marks `provider_instrument_mappings.provider_status='NOT_FOUND'`; adds to `review_required` list. `DELISTED` reserved for manual confirmation only. Does NOT auto-change instrument `status` or `is_tradable`. Manual review required to distinguish delisted vs suspended. |
 | Duplicate sync (idempotent) | Returns 'updated' or 'skipped' without creating duplicates |
+
+**Important distinction:** Provider mapping metadata (`provider_status`, `sync_status`, `last_synced_at`) is allowed to change during synchronization. The prohibition is against deleting historical records or changing Tradewise instrument `status`/`is_tradable` solely because a provider symbol is absent from `exchangeInfo`. Internal instrument identity and financial history (`instruments`, `trades`, `positions`, `orders`) are never deleted or modified solely due to provider absence.
 
 ### Delisted/Suspended Limitation
 
 Binance `exchangeInfo` only returns currently active symbols. No historical delisting registry, no suspension vs delisting distinction. Current implementation:
-- Marks provider status `DELISTED` for absent symbols
+- Marks provider status `NOT_FOUND` for absent symbols (non-definitive — absence does not prove permanent delisting)
+- Reserves `DELISTED` for manual confirmation only
 - Returns `review_required` array with instrument ID, status, financial history flag, and note
 - Never deletes records or modifies instruments with financial history
-- Manual review required to confirm permanent delisting vs temporary suspension
+- Manual review required to confirm permanent delisting vs temporary suspension before setting `DELISTED`
+
+### Curated Symbol List
+
+`config/binance_curated_symbols.php` contains a proposed list of 50 liquid, established USDT Spot pairs selected from eligible candidates. It is configuration-only — no database table or schema change. The list is a proposal for review, not authorization to synchronize.
 
 ### Test Results
 
-- **58 tests passing** (40 existing auth/example + 18 new Binance sync tests), **286 assertions**
+- **64 tests passing** (42 existing auth/example + 22 new Binance sync tests), **360 assertions**
 - All tests use `Http::fake()` — no live Binance calls
-- Coverage: parsing, eligibility, filters, precision, REST errors/retries, sync lifecycle, delisted handling, financial history preservation
+- Coverage: parsing, eligibility, filters, precision, REST errors/retries, sync lifecycle, delisted handling (NOT_FOUND vs DELISTED semantics, suspended reinstatement, financial history preservation), curated list validation, dry-run no-changes
 
 ### Current Database State
 
-- **2 instruments**, **2 provider mappings** — residual test data (SQLite in-memory, rolled back per test)
-- Phase 1 seed data intact (Binance exchange, SPOT market, Binance market-data provider)
-- No production curated synchronization executed
+- **50 instruments**, **50 provider mappings** — curated synchronization completed 2026-12-24 (48 created, 2 pre-existing updated).
+- Phase 1 seed data intact (Binance exchange, SPOT market, Binance market-data provider).
+- Financial history tables (`orders`, `trades`, `positions`, `account_transactions`, `balance_reservations`) unchanged — 0 records each.

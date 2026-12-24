@@ -291,10 +291,12 @@ class BinanceInstrumentSyncService
      * - Temporarily suspended (maintenance, regulatory, etc.)
      * - Never existed (edge case)
      *
-     * This method conservatively marks symbols as DELISTED in the provider mapping
-     * but does NOT change the instrument's is_tradable status or trading rules.
-     * Manual review is required to confirm permanent delisting vs temporary suspension.
+     * Because absence from exchangeInfo does not prove permanent delisting,
+     * absent symbols are marked with provider_status 'NOT_FOUND' (non-definitive).
+     * The definitive 'DELISTED' status is reserved for manual confirmation only.
+     * This method does NOT change Tradewise instruments.status or is_tradable.
      * Instruments with financial history are NEVER modified.
+     * Never deletes instruments or provider mappings.
      */
     public function handleDelistedSymbols(): array
     {
@@ -309,22 +311,23 @@ class BinanceInstrumentSyncService
         $currentSet = array_flip($currentSymbols);
 
         $results = [
+            'not_found' => 0,
             'suspended' => 0,
-            'delisted' => 0,
+            'confirmed_delisted' => 0,
             'review_required' => [],
         ];
 
         foreach ($mappings as $mapping) {
             if (!isset($currentSet[$mapping->provider_symbol])) {
-                // Symbol no longer in Binance exchangeInfo
-                // Could be delisted OR suspended - we cannot distinguish from exchangeInfo alone
-                // Mark provider status as DELISTED but require manual review
+                // Symbol absent from latest exchangeInfo - non-definitive status
+                // Could be permanently delisted, temporarily suspended, or edge case
+                // Mark as NOT_FOUND for manual review - do NOT infer permanent delisting
                 $mapping->update([
-                    'provider_status' => 'DELISTED',
+                    'provider_status' => 'NOT_FOUND',
                     'last_synced_at' => Carbon::now(),
                     'sync_status' => 'synced',
                 ]);
-                $results['delisted']++;
+                $results['not_found']++;
 
                 // Add to review list with instrument info
                 $results['review_required'][] = [
@@ -332,7 +335,7 @@ class BinanceInstrumentSyncService
                     'instrument_id' => $mapping->instrument->id,
                     'instrument_status' => $mapping->instrument->status,
                     'has_financial_history' => $this->instrumentHasFinancialHistory($mapping->instrument),
-                    'note' => 'Absent from Binance exchangeInfo - verify if permanently delisted or temporarily suspended',
+                    'note' => 'Absent from Binance exchangeInfo - verify if permanently delisted or temporarily suspended before setting DELISTED',
                 ];
 
                 // Do NOT automatically update instrument status - requires manual confirmation
