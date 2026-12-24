@@ -747,8 +747,74 @@ No remaining ambiguity blocks schema approval. All 13 migrations are fully defin
 - `market_quotes`: Table created with all 19 columns, FK (RESTRICT), unique + 2 indexes
 
 ### Remaining for Subsequent Phases
-- Binance REST API integration (instrument sync endpoint)
 - Binance WebSocket integration (quote stream → `market_quotes` upserts)
-- Crypto instrument synchronization (populate `instruments` + `provider_instrument_mappings`)
 - Order execution engine reading from `market_quotes` with `execution_pricing_mode` logic
 - No instruments or provider mappings seeded in Phase 1
+
+---
+
+## Phase 2A: Binance REST Integration & Instrument Sync (2026-12-14) — **COMPLETED**
+
+### Implementation (No Migrations — No Schema Changes)
+
+| Component | File | Purpose |
+|---|---|---|
+| Config | `config/binance.php` | Base URL, timeouts, quote currencies, eligible statuses, market types |
+| REST Client | `app/Services/MarketData/Binance/BinanceRestClient.php` | Public `GET /api/v3/exchangeInfo` with retry on 5xx/429/connection errors |
+| Parser | `app/Services/MarketData/Binance/BinanceExchangeInfoParser.php` | Eligibility filtering (USDT Spot, TRADING) + filter parsing (PRICE_FILTER, LOT_SIZE, MARKET_LOT_SIZE, MIN_NOTIONAL, NOTIONAL) |
+| DTOs | `app/Services/MarketData/Binance/Data/BinanceSymbolData.php`, `BinanceFilterData.php` | Decimal-safe value objects with precision calculation |
+| Sync Service | `app/Services/MarketData/Binance/BinanceInstrumentSyncService.php` | DB-transactional create/update of `instruments` + `provider_instrument_mappings`; preserves financial history |
+| CLI Command | `app/Console/Commands/BinanceInstrumentSyncCommand.php` | `binance:sync-instruments` with `--list`, `--select`, `--dry-run`, `--handle-delisted`, `--all` |
+| Models | `app/Models/{AssetClass,Exchange,Market,MarketDataProvider,Instrument,ProviderInstrumentMapping,Order,Trade,Position,TradingAccount}.php` | Eloquent models with decimal casts |
+
+### Memory-Efficient Response Parsing
+
+Binance `exchangeInfo` returns ~18MB raw JSON (1400+ symbols). Full decode exceeds 128MB PHP limit.
+Solution: `BinanceRestClient::parseExchangeInfoStream()` extracts `symbols` array substring, parses each symbol object individually via bracket counting, early-filters for USDT/SPOT/TRADING, and keeps only required fields. Peak memory stays under 128MB.
+
+### CLI Workflow
+
+```bash
+# 1. List eligible USDT Spot symbols (~542 at implementation time — point-in-time count)
+php artisan binance:sync-instruments --list
+
+# 2. Preview sync (no changes) — comma-separated or repeated flags
+php artisan binance:sync-instruments --select=BTCUSDT,ETHUSDT,BNBUSDT --dry-run
+php artisan binance:sync-instruments --select=BTCUSDT --select=ETHUSDT --dry-run
+
+# 3. Sync curated subset (marks is_tradable=true)
+php artisan binance:sync-instruments --select=BTCUSDT,ETHUSDT,BNBUSDT
+
+# 4. Handle delisted/suspended symbols — conservative, review-required approach
+php artisan binance:sync-instruments --handle-delisted
+```
+
+### Lifecycle Handling
+
+| Scenario | Behavior |
+|---|---|
+| New eligible symbol | Creates `instruments` + `provider_instrument_mappings` with `is_tradable=true`, `sync_status='synced'` |
+| Existing symbol, changed filters | Updates instrument trading config (tick_size, quantity_step, etc.) if no financial history |
+| Existing instrument with trades/positions | Skips instrument update; only updates mapping metadata (`provider_status`, `last_synced_at`) |
+| Symbol absent from exchangeInfo | Marks `provider_instrument_mappings.provider_status='DELISTED'`; adds to `review_required` list. Does NOT auto-change instrument `status` or `is_tradable`. Manual review required to distinguish delisted vs suspended. |
+| Duplicate sync (idempotent) | Returns 'updated' or 'skipped' without creating duplicates |
+
+### Delisted/Suspended Limitation
+
+Binance `exchangeInfo` only returns currently active symbols. No historical delisting registry, no suspension vs delisting distinction. Current implementation:
+- Marks provider status `DELISTED` for absent symbols
+- Returns `review_required` array with instrument ID, status, financial history flag, and note
+- Never deletes records or modifies instruments with financial history
+- Manual review required to confirm permanent delisting vs temporary suspension
+
+### Test Results
+
+- **58 tests passing** (40 existing auth/example + 18 new Binance sync tests), **286 assertions**
+- All tests use `Http::fake()` — no live Binance calls
+- Coverage: parsing, eligibility, filters, precision, REST errors/retries, sync lifecycle, delisted handling, financial history preservation
+
+### Current Database State
+
+- **2 instruments**, **2 provider mappings** — residual test data (SQLite in-memory, rolled back per test)
+- Phase 1 seed data intact (Binance exchange, SPOT market, Binance market-data provider)
+- No production curated synchronization executed

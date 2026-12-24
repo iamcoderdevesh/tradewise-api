@@ -370,4 +370,24 @@ All blocking decisions resolved. Schema ready for migration generation.
 - **NSE/BSE records preserved** unchanged (inactive, pending stock provider).
 - **Composer**: `ext-bcmath` declared as required platform dependency.
 - **No crypto instruments or provider mappings seeded** — instrument sync is a subsequent phase.
-- **Remaining for later phases**: Binance REST/WebSocket integration, instrument synchronization, quote ingestion into `market_quotes`, order execution against cached quotes.
+- **Remaining for later phases**: Binance WebSocket integration, quote ingestion into `market_quotes`, order execution against cached quotes.
+
+### Phase 2A (Binance REST API Integration & Instrument Synchronization) — Completed 2026-12-14
+
+- **Binance REST client** (`app/Services/MarketData/Binance/BinanceRestClient.php`): Public `GET /api/v3/exchangeInfo` with configurable base URL, timeouts (3s connect, 10s request), and retry on 5xx/429/connection errors. No API credentials required.
+- **Memory-efficient response parsing**: Extracts and parses each symbol object individually from the ~18MB `exchangeInfo` JSON using bracket counting, early-filtering for USDT/SPOT/TRADING, and keeping only needed fields. Avoids full-array decode that would exceed 128MB PHP memory limit.
+- **ExchangeInfo parser** (`BinanceExchangeInfoParser.php`): Extracts eligible USDT Spot symbols with `status=TRADING`. Parses `PRICE_FILTER`, `LOT_SIZE`, `MARKET_LOT_SIZE`, `MIN_NOTIONAL`, `NOTIONAL` filters. Decimal values preserved as strings; BCMath used for all comparisons (scale 18). Does NOT use `baseAssetPrecision`/`quoteAssetPrecision` as substitutes for tick/step filters.
+- **Symbol data DTOs** (`Data/BinanceSymbolData.php`, `Data/BinanceFilterData.php`): Typed value objects with precision calculation from tick/step sizes.
+- **Sync service** (`BinanceInstrumentSyncService.php`): Creates/updates `instruments` and `provider_instrument_mappings` in DB transactions. Marks instruments `is_tradable=true` only when explicitly curated via CLI. Preserves instruments with financial history (trades/positions/orders) — only updates provider mapping metadata.
+- **Conservative delisted/suspended handling**: Binance `exchangeInfo` only returns active symbols; cannot distinguish permanent delisting from temporary suspension. `--handle-delisted` marks provider status `DELISTED` and returns `review_required` list for manual verification. Does NOT auto-change instrument `status` or `is_tradable`. Never deletes records or modifies instruments with financial history.
+- **CLI command** (`binance:sync-instruments`):
+  - `--list`: Display all eligible USDT Spot symbols in table format (542 at time of implementation — point-in-time observation)
+  - `--select=BTCUSDT,ETHUSDT`: Sync curated subset (comma-separated or repeated `--select` flags)
+  - `--dry-run`: Preview without changes
+  - `--handle-delisted`: Update provider status for symbols no longer on Binance; returns review list
+  - `--all`: Sync all eligible (requires confirmation, not recommended)
+- **Configuration** (`config/binance.php`): Base URL, base path, timeouts, quote currencies (`['USDT']`), eligible statuses (`['TRADING']`), market types (`['SPOT']`) — all env-configurable.
+- **Models created**: `AssetClass`, `Exchange`, `Market`, `MarketDataProvider`, `Instrument`, `ProviderInstrumentMapping`, `Order`, `Trade`, `Position`, `TradingAccount` (decimal casts on all financial columns).
+- **Tests**: 18 new tests in `tests/Feature/BinanceInstrumentSyncTest.php` covering parsing, eligibility filters, REST client (success/error/retry/timeout), sync lifecycle (create/update/skip/preserve), delisted handling, and precision cap. **All 58 tests passing (40 existing + 18 new), 286 assertions**. No live Binance calls in tests (Http::fake).
+- **No migrations created or executed**. No schema changes. No destructive commands run.
+- **Actual curated synchronization not yet executed** — residual test data only (2 instruments, 2 mappings in SQLite test DB, rolled back per test). Production database has 0 instruments and 0 provider mappings.
