@@ -186,10 +186,20 @@ class BinanceInstrumentSyncCommand extends Command
         try {
             $results = $this->syncService->handleDelistedSymbols();
 
-            $this->info('Delisted handling complete');
-            $this->info('===========================');
+            $this->info('Delisted/suspended handling complete');
+            $this->info('================================');
+            $this->line("Not Found: {$results['not_found']}");
             $this->line("Suspended: {$results['suspended']}");
-            $this->line("Delisted:  {$results['delisted']}");
+            $this->line("Confirmed Delisted: {$results['confirmed_delisted']}");
+
+            if (!empty($results['review_required'])) {
+                $this->newLine();
+                $this->warn("Review required for {$results['not_found']} symbol(s) absent from Binance:");
+                foreach ($results['review_required'] as $review) {
+                    $this->line("  - {$review['symbol']} (instrument ID {$review['instrument_id']}, status: {$review['instrument_status']})");
+                    $this->line("    {$review['note']}");
+                }
+            }
 
             return Command::SUCCESS;
         } catch (\Throwable $e) {

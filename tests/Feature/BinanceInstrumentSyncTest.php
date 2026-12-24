@@ -716,21 +716,22 @@ class BinanceInstrumentSyncTest extends TestCase
         $this->assertEquals(1, Instrument::where('symbol', 'BTCUSDT')->count());
         $this->assertEquals(1, Instrument::where('symbol', 'OLDUSDT')->count());
 
-        // Now OLDUSDT is delisted (second API call only returns BTCUSDT)
+        // Now OLDUSDT is absent from exchangeInfo (second API call only returns BTCUSDT)
         $results = $service->handleDelistedSymbols();
 
         $this->assertEquals(0, $results['suspended']);
-        $this->assertEquals(1, $results['delisted']);
+        $this->assertEquals(0, $results['confirmed_delisted']);
+        $this->assertEquals(1, $results['not_found']);
         $this->assertArrayHasKey('review_required', $results);
         $this->assertCount(1, $results['review_required']);
 
-        // Verify OLDUSDT mapping marked as DELISTED but instrument status unchanged
-        // (conservative approach: we can't distinguish delisted from suspended)
+        // Verify OLDUSDT mapping marked as NOT_FOUND (non-definitive), not DELISTED
+        // Absence from exchangeInfo does not prove permanent delisting
         $instrument = Instrument::where('symbol', 'OLDUSDT')->first();
         $this->assertEquals('active', $instrument->status); // Instrument status NOT auto-changed
 
         $mapping = ProviderInstrumentMapping::where('provider_symbol', 'OLDUSDT')->first();
-        $this->assertEquals('DELISTED', $mapping->provider_status);
+        $this->assertEquals('NOT_FOUND', $mapping->provider_status);
 
         // Verify review_required contains expected info
         $review = $results['review_required'][0];
@@ -739,6 +740,252 @@ class BinanceInstrumentSyncTest extends TestCase
         $this->assertEquals('active', $review['instrument_status']);
         $this->assertEquals(false, $review['has_financial_history']);
         $this->assertStringContainsString('verify if permanently delisted', $review['note']);
+    }
+
+    public function test_handle_delisted_symbols_absent_marks_not_found_not_delisted(): void
+    {
+        $client = new BinanceRestClient();
+        $parser = new BinanceExchangeInfoParser();
+
+        Http::fake([
+            'api.binance.com/api/v3/exchangeInfo' => Http::sequence()
+                ->push($this->makeExchangeInfo([
+                    $this->makeSymbol('BTCUSDT', 'BTC', 'USDT', $this->makeSymbolFilters('0.01', '0.00001')),
+                    $this->makeSymbol('OLDUSDT', 'OLD', 'USDT', $this->makeSymbolFilters('0.01', '0.00001')),
+                ]), 200)
+                ->push($this->makeExchangeInfo([
+                    $this->makeSymbol('BTCUSDT', 'BTC', 'USDT', $this->makeSymbolFilters('0.01', '0.00001')),
+                ]), 200),
+        ]);
+
+        $service = new BinanceInstrumentSyncService($client, $parser);
+
+        $service->syncSelectedSymbols(['BTCUSDT', 'OLDUSDT']);
+
+        // Absence from exchangeInfo marks NOT_FOUND, not DELISTED
+        $results = $service->handleDelistedSymbols();
+
+        $this->assertEquals(1, $results['not_found']);
+        $this->assertEquals(0, $results['confirmed_delisted']);
+        $this->assertEquals(0, $results['suspended']);
+
+        $mapping = ProviderInstrumentMapping::where('provider_symbol', 'OLDUSDT')->first();
+        $this->assertEquals('NOT_FOUND', $mapping->provider_status);
+
+        // Instrument status and tradability unchanged
+        $instrument = Instrument::where('symbol', 'OLDUSDT')->first();
+        $this->assertEquals('active', $instrument->status);
+        $this->assertTrue($instrument->is_tradable);
+    }
+
+    public function test_handle_delisted_symbols_suspended_reinstated_when_trading(): void
+    {
+        $client = new BinanceRestClient();
+        $parser = new BinanceExchangeInfoParser();
+
+        Http::fake([
+            'api.binance.com/api/v3/exchangeInfo' => Http::sequence()
+                ->push($this->makeExchangeInfo([
+                    $this->makeSymbol('BTCUSDT', 'BTC', 'USDT', $this->makeSymbolFilters('0.01', '0.00001')),
+                ]), 200)
+                ->push($this->makeExchangeInfo([
+                    $this->makeSymbol('BTCUSDT', 'BTC', 'USDT', $this->makeSymbolFilters('0.01', '0.00001')),
+                    $this->makeSymbol('OLDUSDT', 'OLD', 'USDT', $this->makeSymbolFilters('0.01', '0.00001')),
+                ]), 200),
+        ]);
+
+        $service = new BinanceInstrumentSyncService($client, $parser);
+
+        $service->syncSelectedSymbols(['BTCUSDT']);
+
+        // Simulate OLDUSDT was previously marked NOT_FOUND
+        $provider = MarketDataProvider::where('code', 'binance')->first();
+        $oldInstrument = Instrument::create([
+            'market_id' => Market::where('code', 'SPOT')->first()->id,
+            'symbol' => 'OLDUSDT',
+            'display_name' => 'OLD/USDT',
+            'base_currency' => 'OLD',
+            'quote_currency' => 'USDT',
+            'price_precision' => 2,
+            'quantity_precision' => 5,
+            'tick_size' => '0.01',
+            'quantity_step' => '0.00001',
+            'min_order_quantity' => '0.00001',
+            'min_order_notional' => null,
+            'lot_size' => '0.00001',
+            'status' => 'active',
+            'is_tradable' => true,
+            'market_min_qty' => null,
+            'market_max_qty' => null,
+            'market_step_size' => null,
+        ]);
+        $mapping = ProviderInstrumentMapping::create([
+            'instrument_id' => $oldInstrument->id,
+            'market_data_provider_id' => $provider->id,
+            'provider_symbol' => 'OLDUSDT',
+            'provider_exchange' => 'BINANCE',
+            'is_primary' => true,
+            'provider_status' => 'NOT_FOUND',
+            'sync_status' => 'synced',
+        ]);
+
+        // Now OLDUSDT is back in exchangeInfo with TRADING - should reset to TRADING
+        $results = $service->handleDelistedSymbols();
+
+        $this->assertEquals(1, $results['suspended']);
+        $this->assertEquals(0, $results['not_found']);
+
+        $mapping = ProviderInstrumentMapping::where('provider_symbol', 'OLDUSDT')->first();
+        $this->assertEquals('TRADING', $mapping->provider_status);
+    }
+
+    public function test_handle_delisted_symbols_never_modifies_instrument_with_financial_history(): void
+    {
+        $client = new BinanceRestClient();
+        $parser = new BinanceExchangeInfoParser();
+
+        Http::fake([
+            'api.binance.com/api/v3/exchangeInfo' => Http::sequence()
+                ->push($this->makeExchangeInfo([
+                    $this->makeSymbol('BTCUSDT', 'BTC', 'USDT', $this->makeSymbolFilters('0.01', '0.00001')),
+                    $this->makeSymbol('OLDUSDT', 'OLD', 'USDT', $this->makeSymbolFilters('0.01', '0.00001')),
+                ]), 200)
+                ->push($this->makeExchangeInfo([
+                    $this->makeSymbol('BTCUSDT', 'BTC', 'USDT', $this->makeSymbolFilters('0.01', '0.00001')),
+                ]), 200),
+        ]);
+
+        $service = new BinanceInstrumentSyncService($client, $parser);
+
+        $service->syncSelectedSymbols(['BTCUSDT', 'OLDUSDT']);
+
+        // Add financial history to OLDUSDT instrument
+        $user = \App\Models\User::factory()->create();
+        $tradingAccount = \App\Models\TradingAccount::create([
+            'user_id' => $user->id,
+            'status' => 'active',
+        ]);
+        $instrument = Instrument::where('symbol', 'OLDUSDT')->first();
+        \Illuminate\Support\Facades\DB::table('positions')->insert([
+            'trading_account_id' => $tradingAccount->id,
+            'instrument_id' => $instrument->id,
+            'net_quantity' => '0.001',
+            'average_entry_price' => '50000',
+            'realized_pnl' => '0',
+            'unrealized_pnl' => '0',
+            'updated_at' => now(),
+        ]);
+
+        // OLDUSDT absent from second exchangeInfo
+        $results = $service->handleDelistedSymbols();
+
+        $this->assertEquals(1, $results['not_found']);
+
+        // Mapping marked NOT_FOUND but instrument never touched
+        $mapping = ProviderInstrumentMapping::where('provider_symbol', 'OLDUSDT')->first();
+        $this->assertEquals('NOT_FOUND', $mapping->provider_status);
+
+        $instrument = Instrument::where('symbol', 'OLDUSDT')->first();
+        $this->assertEquals('active', $instrument->status);
+        $this->assertTrue($instrument->is_tradable);
+    }
+
+    public function test_curated_list_contains_only_eligible_symbols(): void
+    {
+        $curatedPath = config_path('binance_curated_symbols.php');
+        $this->assertFileExists($curatedPath);
+
+        $curated = require $curatedPath;
+        $this->assertArrayHasKey('symbols', $curated);
+        $this->assertIsArray($curated['symbols']);
+        $this->assertCount(50, $curated['symbols']);
+
+        // All curated symbols must be present in current Binance exchangeInfo
+        $client = new BinanceRestClient();
+        $parser = new BinanceExchangeInfoParser();
+
+        Http::fake([
+            'api.binance.com/api/v3/exchangeInfo' => Http::response([
+                'timezone' => 'UTC',
+                'serverTime' => 1234567890,
+                'symbols' => array_map(function ($symbol) {
+                    return $this->makeSymbol(
+                        $symbol,
+                        substr($symbol, 0, -4),
+                        'USDT',
+                        $this->makeSymbolFilters('0.01', '0.00001')
+                    );
+                }, $curated['symbols']),
+            ], 200),
+        ]);
+
+        $symbols = $parser->parseEligibleSymbols($client->getExchangeInfo());
+        $eligibleSymbols = array_column(array_map(fn ($s) => [
+            'symbol' => $s->symbol,
+            'baseAsset' => $s->baseAsset,
+            'quoteAsset' => $s->quoteAsset,
+        ], $symbols), null, 'symbol');
+
+        foreach ($curated['symbols'] as $symbol) {
+            $this->assertArrayHasKey($symbol, $eligibleSymbols, "Curated symbol {$symbol} not found in Binance exchangeInfo");
+        }
+    }
+
+    public function test_dry_run_makes_no_database_changes(): void
+    {
+        $client = new BinanceRestClient();
+        $parser = new BinanceExchangeInfoParser();
+        $service = new BinanceInstrumentSyncService($client, $parser);
+
+        Http::fake([
+            'api.binance.com/api/v3/exchangeInfo' => Http::response([
+                'timezone' => 'UTC',
+                'serverTime' => 1234567890,
+                'symbols' => [
+                    $this->makeSymbol('BTCUSDT', 'BTC', 'USDT', $this->makeSymbolFilters('0.01', '0.00001')),
+                ],
+            ], 200),
+        ]);
+
+        // Verify database starts empty
+        $this->assertEquals(0, Instrument::count());
+
+        // Fetch-only operation (dry-run equivalent) must not modify database
+        $results = $service->fetchEligibleSymbols();
+        $this->assertCount(1, $results);
+
+        $this->assertEquals(0, Instrument::count());
+        $this->assertEquals(0, ProviderInstrumentMapping::count());
+    }
+
+    public function test_handle_delisted_symbols_never_deletes_records(): void
+    {
+        $client = new BinanceRestClient();
+        $parser = new BinanceExchangeInfoParser();
+
+        Http::fake([
+            'api.binance.com/api/v3/exchangeInfo' => Http::sequence()
+                ->push($this->makeExchangeInfo([
+                    $this->makeSymbol('BTCUSDT', 'BTC', 'USDT', $this->makeSymbolFilters('0.01', '0.00001')),
+                    $this->makeSymbol('OLDUSDT', 'OLD', 'USDT', $this->makeSymbolFilters('0.01', '0.00001')),
+                ]), 200)
+                ->push($this->makeExchangeInfo([
+                    $this->makeSymbol('BTCUSDT', 'BTC', 'USDT', $this->makeSymbolFilters('0.01', '0.00001')),
+                ]), 200),
+        ]);
+
+        $service = new BinanceInstrumentSyncService($client, $parser);
+
+        $service->syncSelectedSymbols(['BTCUSDT', 'OLDUSDT']);
+
+        $mappingCountBefore = ProviderInstrumentMapping::count();
+        $instrumentCountBefore = Instrument::count();
+
+        $service->handleDelistedSymbols();
+
+        // No records deleted
+        $this->assertEquals($mappingCountBefore, ProviderInstrumentMapping::count());
+        $this->assertEquals($instrumentCountBefore, Instrument::count());
     }
 
     // ==================== Precision Cap Tests ====================
