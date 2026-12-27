@@ -2,6 +2,13 @@
 
 namespace App\Providers;
 
+use Amp\Websocket\Client\Rfc6455Connector;
+use Amp\Websocket\Client\WebsocketConnector;
+use App\Console\Commands\BinanceIngestQuotesCommand;
+use App\Services\MarketData\Binance\BinanceWebSocketClient;
+use App\Services\MarketData\Binance\BinanceWebSocketConsumer;
+use App\Services\MarketData\QuoteBuffer;
+use App\Services\MarketData\QuoteRepository;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
@@ -14,7 +21,33 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        //
+        $this->app->singleton(QuoteRepository::class, function ($app) {
+            return new QuoteRepository($app->make('db')->connection());
+        });
+
+        $this->app->singleton(QuoteBuffer::class, function ($app) {
+            $config = config('binance_websocket.buffer', []);
+            return new QuoteBuffer(
+                $config['capacity'] ?? 100,
+                $config['high_water_mark'] ?? 80,
+            );
+        });
+
+        $this->app->singleton(WebsocketConnector::class, function () {
+            return new Rfc6455Connector();
+        });
+
+        $this->app->singleton(BinanceWebSocketClient::class, function ($app) {
+            return new BinanceWebSocketClient($app->make(WebsocketConnector::class));
+        });
+
+        $this->app->singleton(BinanceWebSocketConsumer::class, function ($app) {
+            return new BinanceWebSocketConsumer(
+                $app->make(QuoteRepository::class),
+                $app->make(QuoteBuffer::class),
+                $app->make(BinanceWebSocketClient::class),
+            );
+        });
     }
 
     /**
@@ -29,5 +62,17 @@ class AppServiceProvider extends ServiceProvider
         RateLimiter::for('register', function (Request $request) {
             return Limit::perMinute(3)->by($request->ip());
         });
+    }
+
+    /**
+     * Get the commands for the application.
+     *
+     * @return array<string, class-string>
+     */
+    public function commands($commands = []): array
+    {
+        return array_merge((array) $commands, [
+            BinanceIngestQuotesCommand::class,
+        ]);
     }
 }
