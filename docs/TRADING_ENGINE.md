@@ -569,6 +569,35 @@ The engine must define its price-selection and stale-data policies.
 
 Do not directly couple order execution to one provider's SDK or response structure.
 
+## 13A. Quote Retrieval Layer (Phase 2C)
+
+Tradewise uses a provider-independent quote retrieval layer to obtain valid execution quotes for MARKET order execution. The trading engine depends on `QuoteProviderInterface`, not on any provider-specific class.
+
+### Interface
+`QuoteProviderInterface::getQuote(int $instrumentId, string $pricingMode, string $side): QuoteResult`
+
+Validates pricing mode (`BID_ASK` or `LAST_TRADED_PRICE`) and side (`buy` or `sell`). Returns an immutable `QuoteResult` with all monetary values as decimal strings.
+
+### Price selection
+- `BID_ASK` + `buy` → Ask price.
+- `BID_ASK` + `sell` → Bid price.
+- `LAST_TRADED_PRICE` + `buy`/`sell` → Last traded price.
+
+The opposite side may be missing without invalidating the requested-side quote (e.g. a BID_ASK BUY quote is valid with only Ask present).
+
+### Source precedence
+1. **WebSocket cache (`market_quotes`)** — primary source. Validated for side-specific completeness and freshness against `markets.quote_freshness_threshold_seconds` (default 5s). Uses `bid_ask_receive_time` (BID_ASK) or `last_receive_time` (LAST_TRADED_PRICE); invalid/future receive timestamps are rejected.
+2. **Binance REST fallback** — used when the cache quote is missing, incomplete, or stale. `bookTicker` for BID_ASK, `ticker/price` for LAST_TRADED_PRICE. 2s connect / 5s read timeouts. Results are ephemeral and **never written to `market_quotes`**.
+
+### Circuit breaker
+Endpoint-specific cache-backed circuit breakers (`binance:bookTicker`, `binance:tickerPrice`) using the existing `cache`/`cache_locks` tables — no new migrations, no Redis. CLOSED → OPEN after 5 consecutive failures → 60s cooldown → HALF_OPEN allows a single atomic probe. Successful probe closes the breaker and resets failures; failed probe reopens for another 60s.
+
+### Exceptions
+Provider-independent: `QuoteProviderException` (base), `QuoteUnavailableException` (all sources exhausted), `CircuitBreakerOpenException` (breaker OPEN), `InvalidQuoteException` (invalid mode/side).
+
+### Decimals
+All monetary values as strings; `bccomp()` comparisons at scale 10; no PHP `float`/`double`.
+
 ## 14. Order Cancellation and Modification
 
 Orders may be cancelled or modified only when their current status and execution history permit it.

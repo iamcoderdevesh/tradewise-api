@@ -412,3 +412,22 @@ All blocking decisions resolved. Schema ready for migration generation.
 - **Test Configuration**: `phpunit.mysql.xml` (MySQL config, `tradewise_test` database) and `.env.testing.mysql` (testing env vars) created — separate from the app `tradewise` database.
 - **Dependency Report**: `amphp/websocket-client:^2.0` installed (v2.0.2). Transitive deps: `amphp/amp ^3`, `amphp/byte-stream ^2.1`, `revolt/event-loop ^1||^0.2`, all PHP >=8.1 compatible. PHP 8.3.35, Laravel 13.17, ext-bcmath. `composer audit` reports 43 pre-existing advisories across 10 packages (`guzzlehttp/guzzle`, `laravel/framework`, `league/commonmark`, `nesbot/carbon`, `symfony/error-handler`, `symfony/http-foundation`, `symfony/http-kernel`, plus 3 others); **none** are associated with `amphp/websocket-client` or its transitive dependencies, and none are newly introduced by Phase 2B. `guzzlehttp/psr7` NOT downgraded (remains 3.6.0).
 - **No migrations**, **no new tables**, **no Redis/queues**, **no schema changes**, **no live ingestion**, **no write to app `tradewise` DB**, **no order/balance/ledger logic modified**.
+
+### Phase 2C (Provider-Independent Quote Retrieval and REST Fallback) — Completed 2026-12-27
+
+- **Interface** (`app/Services/MarketData/QuoteProviderInterface.php`): `getQuote(int $instrumentId, string $pricingMode, string $side): QuoteResult`. Provider-independent; validates pricing mode (`BID_ASK`/`LAST_TRADED_PRICE`) and side (`buy`/`sell`).
+- **Implementation** (`app/Services/MarketData/Binance/BinanceQuoteProvider.php`): WebSocket `market_quotes` cache primary source; Binance REST fallback (bookTicker for BID_ASK, ticker/price for LAST_TRADED_PRICE).
+- **Result DTO** (`app/Services/MarketData/QuoteResult.php`): Immutable, all decimals as strings, nullable optional fields, distinct local receive timestamp vs provider event timestamp.
+- **REST client** (`app/Services/MarketData/Binance/BinanceRestQuoteClient.php`): 2s connect / 5s read timeouts; wraps Laravel HTTP exceptions as `QuoteProviderException`.
+- **Circuit breaker** (`app/Services/MarketData/CircuitBreaker.php`): Cache-backed (existing `cache`/`cache_locks` tables, no new migrations, no Redis). CLOSED → OPEN after 5 consecutive failures → 60s cooldown → HALF_OPEN single probe (atomic `add()` lock with TTL). Endpoint-specific (`binance:bookTicker`, `binance:tickerPrice`).
+- **Side-specific completeness**: BID_ASK BUY requires valid Ask; BID_ASK SELL requires valid Bid; LAST_TRADED_PRICE requires valid Last. Opposite side missing does NOT invalidate requested-side quote.
+- **Freshness**: vs `markets.quote_freshness_threshold_seconds` using `bid_ask_receive_time` (BID_ASK) or `last_receive_time` (LTP); invalid/future receive timestamps rejected.
+- **Ephemeral REST results**: never written to `market_quotes`.
+- **No PHP floats**: `bccomp()` comparisons at scale 10; no `float`/`double`.
+- **Exceptions** (`app/Services/MarketData/Exceptions/*`): `QuoteProviderException`, `QuoteUnavailableException`, `CircuitBreakerOpenException`, `InvalidQuoteException`.
+- **Config** (`config/binance.php`): quote endpoints, quote timeouts (2s/5s), circuit breaker settings (5 failures, 60s cooldown).
+- **DI** (`app/Providers/AppServiceProvider.php`): singleton bindings for `QuoteProviderInterface`, `CircuitBreaker`, `BinanceRestQuoteClient`.
+- **Tests**:
+  - Unit: `tests/Unit/QuoteResultTest.php`, `CircuitBreakerTest.php`, `BinanceRestQuoteClientTest.php`, `BinanceQuoteProviderTest.php` — 22 passing.
+  - Feature (`@group mysql`): `tests/Feature/BinanceQuoteProviderTest.php` — 11 passing against `tradewise_test`.
+- **No migrations**, **no new tables**, **no Redis/queues**, **no live WebSocket startup**, **no order/balance/ledger logic modified**.

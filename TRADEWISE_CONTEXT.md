@@ -31,6 +31,7 @@
 | **Idempotency** | Client UUID v4 in `Idempotency-Key` header, scoped to `trading_account_id`; SHA-256 payload hash; no TTL in MVP. |
 | **Quote Validation** | Server-side only; freshness threshold per market (`markets.quote_freshness_threshold_seconds`, default 5s); BUY=Ask, SELL=Bid; no fallback to LTP. |
 | **Concurrency** | Row-level locks (`FOR UPDATE`) on `account_balances` (buy) and `positions` (sell); lock ordering: balances → positions. |
+| **Quote Retrieval** (Phase 2C) | Provider-independent `QuoteProviderInterface`; WebSocket `market_quotes` cache primary; Binance REST fallback (bookTicker for BID_ASK, ticker/price for LAST_TRADED_PRICE); side-specific completeness; endpoint-specific circuit breakers (5 failures → 60s cooldown → single probe); REST results ephemeral (never written to `market_quotes`); all decimals as strings. |
 | **Seeders** | Reference data via seeders (`asset_classes`, `exchanges`, `markets`, `market_data_providers`); **3 executed** (asset_classes, exchanges, markets). Provider seeders pending provider selection. |
 
 ---
@@ -162,6 +163,17 @@
   - Delisted handling: absent symbols marked `NOT_FOUND` (non-definitive), `DELISTED` reserved for manual confirmation
   - No records deleted or modified in `orders`, `trades`, `positions`, `account_transactions`, `balance_reservations`
   - All 64 tests passing (360 assertions), no live Binance calls in tests
+
+- **Phase 2C — Provider-Independent Quote Retrieval and REST Fallback (completed 2026-12-27):**
+  - `QuoteProviderInterface`, `BinanceQuoteProvider`, `BinanceRestQuoteClient`, `QuoteResult`, `CircuitBreaker`, provider exceptions
+  - WebSocket `market_quotes` cache primary source; REST fallback (bookTicker for BID_ASK, ticker/price for LAST_TRADED_PRICE)
+  - Side-specific completeness (BUY=Ask/SELL=Bid for BID_ASK; Last for LAST_TRADED_PRICE); freshness vs `markets.quote_freshness_threshold_seconds`
+  - Endpoint-specific circuit breakers (5 failures → 60s cooldown → single half-open probe), cache-backed (existing `cache`/`cache_locks` tables)
+  - REST results ephemeral — never written to `market_quotes`; all decimals as strings
+  - `config/binance.php` quote endpoints/timeouts/breaker settings; `AppServiceProvider` bindings
+  - Unit tests: 22 passing (QuoteResult, CircuitBreaker incl. HALF_OPEN probe, BinanceRestQuoteClient, BinanceQuoteProvider validation)
+  - MySQL feature tests: 11 passing against `tradewise_test` (cache hit all modes/sides, REST fallback miss/incomplete/stale, no writes to market_quotes, invalid mode/side, REST failure→QuoteUnavailableException, circuit breaker open→CircuitBreakerOpenException)
+  - SQLite suite: 114 tests (90 passed, 24 skipped), no regressions
 
 ---
 
