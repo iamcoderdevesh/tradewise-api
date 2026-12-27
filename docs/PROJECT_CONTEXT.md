@@ -370,7 +370,7 @@ All blocking decisions resolved. Schema ready for migration generation.
 - **NSE/BSE records preserved** unchanged (inactive, pending stock provider).
 - **Composer**: `ext-bcmath` declared as required platform dependency.
 - **No crypto instruments or provider mappings seeded** — instrument sync is a subsequent phase.
-- **Remaining for later phases**: Binance WebSocket integration, quote ingestion into `market_quotes`, order execution against cached quotes.
+- **Remaining for later phases**: Order execution against cached quotes (Phase 2C). Binance WebSocket integration and quote ingestion into `market_quotes` completed in Phase 2B (2026-12-25).
 
 ### Phase 2A (Binance REST API Integration & Instrument Synchronization) — Completed 2026-12-14
 
@@ -395,3 +395,20 @@ All blocking decisions resolved. Schema ready for migration generation.
 - **Tests**: 22 new tests in `tests/Feature/BinanceInstrumentSyncTest.php` covering parsing, eligibility filters, REST client (success/error/retry/timeout), sync lifecycle (create/update/skip/preserve), delisted handling (NOT_FOUND vs DELISTED semantics, suspended reinstatement, financial history preservation), curated list validation, dry-run no-changes, precision cap. **All 64 tests passing (42 existing + 22 new), 360 assertions**. No live Binance calls in tests (Http::fake).
 - **No migrations created or executed**. No schema changes. No destructive commands run.
 - **Actual curated synchronization completed 2026-12-24**: 48 instruments created, 2 pre-existing instruments updated, 50 total instruments and 50 provider mappings in the `tradewise` MySQL database. All 50 instruments marked `is_tradable=true`, `status='active'`. No records deleted or modified in `orders`, `trades`, `positions`, `account_transactions`, or `balance_reservations`.
+
+### Phase 2B (Binance Spot WebSocket Quote Ingestion) — Completed 2026-12-25
+
+- **WebSocket client**: `amphp/websocket-client` v2.0.2 (async WebSocket client based on Amp / Revolt event loop). Replaced incompatible `ratchet/pawl` dependency (psr7 conflict). **No downgrades to existing dependencies**; `guzzlehttp/psr7` remains at 3.6.0.
+- **Configuration** (`config/binance_websocket.php`): Combined-stream endpoint URL, 50 curated USDT Spot symbols (100 streams: 50×bookTicker + 50×aggTrade), reconnect backoff/jitter, shutdown grace period (default 30s), buffer capacity (100), idle/ping timeouts, provider code.
+- **Model** (`app/Models/MarketQuote.php`): Eloquent model for existing `market_quotes` table (no migration — table already exists). Decimal casts on price/qty columns.
+- **Quote DTO** (`app/Services/MarketData/QuoteDto.php`): Immutable decimal-string DTO (symbol, quoteGroup, fields, orderingToken, eventTime, receiveTime, source).
+- **Quote Buffer** (`app/Services/MarketData/QuoteBuffer.php`): Bounded coalescing buffer (capacity 100), coalescing key = (instrument_id, quote_group), exact-update removal semantics, retry/backoff support.
+- **Quote Repository** (`app/Services/MarketData/QuoteRepository.php`): Atomic conditional upsert using MySQL `INSERT … ON DUPLICATE KEY UPDATE` with row alias (`AS new`), positional `?` placeholders (MySQL PDO rejects repeated named parameters). Bid/ask and last-trade groups update independently via separate CASE conditions gated by flag parameters. Ordering-token columns assigned LAST so every acceptance condition compares against original stored values. NULL-token semantics handled. `COALESCE(last_event_time, 0)` tiebreaker for last-trade ordering. `updated_at` refreshed only on accepted writes.
+- **WebSocket Client** (`app/Services/MarketData/Binance/BinanceWebSocketClient.php`): Thin AMPHP wrapper — connect, ping/pong, pause/resume, close, reconnect with backoff.
+- **WebSocket Consumer** (`app/Services/MarketData/Binance/BinanceWebSocketConsumer.php`): Message loop — decode, route, validate, map symbol→instrument, delegate to repository/buffer, handle errors.
+- **Artisan Command** (`app/Console/Commands/BinanceIngestQuotesCommand.php`): `binance:ingest-quotes` — loads instruments from MySQL, starts consumer, signal handling (SIGTERM/SIGINT), shutdown grace period.
+- **Service Provider** (`app/Providers/AppServiceProvider.php`): Container bindings for QuoteRepository + WebSocket client; command registration.
+- **Tests**: 25 tests in `tests/Feature/BinanceWebSocketQuoteIngestionTest.php` (23 `@group mysql`, 2 portable). **All 23 MySQL-specific tests pass against MySQL 8.0.46 on `tradewise_test` database (NOT `tradewise`).** 96 assertions.
+- **Test Configuration**: `phpunit.mysql.xml` (MySQL config, `tradewise_test` database) and `.env.testing.mysql` (testing env vars) created — separate from the app `tradewise` database.
+- **Dependency Report**: `amphp/websocket-client:^2.0` installed (v2.0.2). Transitive deps: `amphp/amp ^3`, `amphp/byte-stream ^2.1`, `revolt/event-loop ^1||^0.2`, all PHP >=8.1 compatible. PHP 8.3.35, Laravel 13.17, ext-bcmath. `composer audit` reports 43 pre-existing advisories across 10 packages (`guzzlehttp/guzzle`, `laravel/framework`, `league/commonmark`, `nesbot/carbon`, `symfony/error-handler`, `symfony/http-foundation`, `symfony/http-kernel`, plus 3 others); **none** are associated with `amphp/websocket-client` or its transitive dependencies, and none are newly introduced by Phase 2B. `guzzlehttp/psr7` NOT downgraded (remains 3.6.0).
+- **No migrations**, **no new tables**, **no Redis/queues**, **no schema changes**, **no live ingestion**, **no write to app `tradewise` DB**, **no order/balance/ledger logic modified**.
