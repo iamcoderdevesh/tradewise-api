@@ -8,12 +8,17 @@ use App\Models\Instrument;
 use App\Models\Market;
 use App\Models\MarketDataProvider;
 use App\Models\ProviderInstrumentMapping;
+use App\Services\MarketData\Binance\BinanceWebSocketClient;
+use App\Services\MarketData\Binance\BinanceWebSocketConsumer;
+use App\Services\MarketData\DatabaseExceptionClassifier;
 use App\Services\MarketData\QuoteBuffer;
 use App\Services\MarketData\QuoteDto;
 use App\Services\MarketData\QuoteRepository;
-use Illuminate\Database\ConnectionInterface;
+use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Mockery;
+use PDOException;
 use Tests\TestCase;
 
 class BinanceWebSocketQuoteIngestionTest extends TestCase
@@ -24,6 +29,12 @@ class BinanceWebSocketQuoteIngestionTest extends TestCase
     {
         parent::setUp();
         $this->seedReferenceData();
+    }
+
+    protected function tearDown(): void
+    {
+        Mockery::close();
+        parent::tearDown();
     }
 
     protected function seedReferenceData(): void
@@ -191,6 +202,56 @@ class BinanceWebSocketQuoteIngestionTest extends TestCase
         $dto = new QuoteDto('NEWUSDT', 'bid_ask', ['bid_price' => '999.00'], '999', null, 1000, 'bookTicker');
         $this->expectException(\RuntimeException::class);
         $buffer->add($dto);
+    }
+
+    public function test_buffer_high_water_mark_pause_and_resume(): void
+    {
+        $buffer = new QuoteBuffer(10, 5);  // capacity 10, high water 5, resume threshold 3
+
+        // Fill up to high water mark (5 entries).
+        for ($i = 0; $i < 5; $i++) {
+            $dto = new QuoteDto('SYM' . $i . 'USDT', 'bid_ask', ['bid_price' => '100.00'], (string) $i, null, 1000, 'bookTicker');
+            $this->assertTrue($buffer->add($dto));
+        }
+
+        $this->assertTrue($buffer->atHighWaterMark());
+        $this->assertFalse($buffer->belowResumeThreshold());
+
+        // Drain 3 entries -> count goes from 5 to 2, below resume threshold (3).
+        $drained = $buffer->drain();
+        $this->assertCount(5, $drained);
+        $this->assertTrue($buffer->belowResumeThreshold());
+
+        // Re-add works after resume (capacity not exceeded).
+        for ($i = 0; $i < 3; $i++) {
+            $dto = new QuoteDto('NEW' . $i . 'USDT', 'bid_ask', ['bid_price' => '200.00'], (string) (100 + $i), null, 2000, 'bookTicker');
+            $this->assertTrue($buffer->add($dto));
+        }
+
+        $this->assertCount(3, $buffer->all());
+        $this->assertFalse($buffer->atHighWaterMark());
+    }
+
+    public function test_buffer_hard_capacity_no_silent_eviction(): void
+    {
+        $buffer = new QuoteBuffer(2, 1);
+
+        $buffer->add(new QuoteDto('AUSDT', 'bid_ask', ['bid_price' => '1.00'], '1', null, 1000, 'bookTicker'));
+        $buffer->add(new QuoteDto('BUSDT', 'bid_ask', ['bid_price' => '2.00'], '2', null, 1000, 'bookTicker'));
+
+        $this->assertTrue($buffer->isFull());
+        $this->assertSame(false, $buffer->canAccept());
+
+        // A new key at capacity throws — never silently evicts.
+        $this->expectException(\RuntimeException::class);
+        $buffer->add(new QuoteDto('CUSDT', 'bid_ask', ['bid_price' => '3.00'], '3', null, 1000, 'bookTicker'));
+    }
+
+    public function test_buffer_resume_threshold_default_is_sixty_percent_of_high_water_mark(): void
+    {
+        $buffer = new QuoteBuffer(100, 80);
+
+        $this->assertSame(48, $buffer->getResumeThreshold());
     }
 
     public function test_buffer_remove_if_matches_exact_update_semantics(): void
@@ -662,5 +723,317 @@ class BinanceWebSocketQuoteIngestionTest extends TestCase
         if (!$this->isMySQL()) {
             $this->markTestSkipped('MySQL-specific test requires MySQL connection; current connection: ' . DB::connection()->getDriverName());
         }
+    }
+
+    // ==================== Consumer Exception Handling Tests ====================
+
+    public function test_consumer_transient_db_exception_retains_quote_for_retry(): void
+    {
+        $instrument = $this->createInstrument('BTCUSDT');
+
+        $repo = Mockery::mock(QuoteRepository::class);
+        $repo->shouldReceive('instrumentId')->with('BTCUSDT')->andReturn($instrument->id);
+        $repo->shouldReceive('isStale')->andReturn(false);
+        $repo->shouldReceive('upsertQuote')
+            ->andThrow(new QueryException(
+                'mysql',
+                'INSERT ...',
+                [],
+                $this->pdoException('08S01', 0)
+            ));
+
+        $buffer = Mockery::mock(QuoteBuffer::class);
+        $buffer->shouldReceive('add')->once()->with(Mockery::type(QuoteDto::class))->andReturn(true);
+
+        $classifier = new DatabaseExceptionClassifier();
+
+        $consumer = $this->buildConsumer($repo, $buffer, $classifier);
+
+        $this->processSingleMessage($consumer, '{"stream":"btcusdt@bookTicker","data":{"s":"BTCUSDT","u":"100","b":"50000.00","B":"0.5","a":"50001.00","A":"0.3"}}', function () use ($repo): bool {
+            throw new QueryException(
+                'mysql',
+                'INSERT ...',
+                [],
+                $this->pdoException('08S01', 0)
+            );
+        });
+
+        $buffer->shouldReceive('add')->andReturnNull();
+    }
+
+    public function test_consumer_permanent_db_exception_propagates(): void
+    {
+        $instrument = $this->createInstrument('BTCUSDT');
+
+        $repo = Mockery::mock(QuoteRepository::class);
+        $repo->shouldReceive('instrumentId')->with('BTCUSDT')->andReturn($instrument->id);
+        $repo->shouldReceive('isStale')->andReturn(false);
+        $repo->shouldReceive('upsertQuote')
+            ->andThrow(new QueryException(
+                'mysql',
+                'INSERT ...',
+                [],
+                $this->pdoException('42S02', 1054)
+            ));
+
+        $buffer = Mockery::mock(QuoteBuffer::class);
+        $buffer->shouldNotReceive('add');
+
+        $classifier = new DatabaseExceptionClassifier();
+
+        $consumer = $this->buildConsumer($repo, $buffer, $classifier);
+
+        $this->expectException(QueryException::class);
+        $this->processSingleMessage($consumer, '{"stream":"btcusdt@bookTicker","data":{"s":"BTCUSDT","u":"100","b":"50000.00","B":"0.5","a":"50001.00","A":"0.3"}}', function () use ($repo): bool {
+            return $repo->upsertQuote(0, new QuoteDto('BTCUSDT', 'bid_ask', [], null, null, 0, 'bookTicker'));
+        });
+    }
+
+    public function test_consumer_stale_token_rejection_not_buffered(): void
+    {
+        $instrument = $this->createInstrument('BTCUSDT');
+
+        $repo = Mockery::mock(QuoteRepository::class);
+        $repo->shouldReceive('instrumentId')->with('BTCUSDT')->andReturn($instrument->id);
+        $repo->shouldReceive('isStale')->andReturn(false);
+        $repo->shouldReceive('upsertQuote')->andReturn(false);
+
+        $buffer = Mockery::mock(QuoteBuffer::class);
+        $buffer->shouldNotReceive('add');
+
+        $classifier = new DatabaseExceptionClassifier();
+
+        $consumer = $this->buildConsumer($repo, $buffer, $classifier);
+
+        $this->processSingleMessage($consumer, '{"stream":"btcusdt@bookTicker","data":{"s":"BTCUSDT","u":"100","b":"50000.00","B":"0.5","a":"50001.00","A":"0.3"}}', function () use ($repo): bool {
+            return false;
+        });
+    }
+
+    public function test_consumer_null_token_rejection_not_buffered(): void
+    {
+        $instrument = $this->createInstrument('BTCUSDT');
+
+        $repo = Mockery::mock(QuoteRepository::class);
+        $repo->shouldReceive('instrumentId')->with('BTCUSDT')->andReturn($instrument->id);
+        $repo->shouldReceive('isStale')->andReturn(false);
+        $repo->shouldReceive('upsertQuote')->andReturn(false);
+
+        $buffer = Mockery::mock(QuoteBuffer::class);
+        $buffer->shouldNotReceive('add');
+
+        $classifier = new DatabaseExceptionClassifier();
+
+        $consumer = $this->buildConsumer($repo, $buffer, $classifier);
+
+        // NULL ordering token → upsertQuote returns false → not buffered.
+        $this->processSingleMessage($consumer, '{"stream":"btcusdt@bookTicker","data":{"s":"BTCUSDT","b":"50000.00","B":"0.5","a":"50001.00","A":"0.3"}}', function () use ($repo): bool {
+            return false;
+        });
+    }
+
+    public function test_retained_quote_retried_and_removed_after_persistence_succeeds(): void
+    {
+        $buffer = new QuoteBuffer(100, 80);
+
+        $dto = new QuoteDto('BTCUSDT', 'bid_ask', ['bid_price' => '50000.00'], '100', null, 1000, 'bookTicker');
+        $this->assertTrue($buffer->add($dto));
+        $this->assertCount(1, $buffer->all());
+
+        $unpersisted = $buffer->drainAndRetry(fn (QuoteDto $entry): bool => true);
+
+        $this->assertSame([], $unpersisted);
+        $this->assertCount(0, $buffer->all());
+    }
+
+    public function test_retained_quote_retry_failure_keeps_entry_unpersisted(): void
+    {
+        $buffer = new QuoteBuffer(100, 80);
+
+        $dto = new QuoteDto('BTCUSDT', 'bid_ask', ['bid_price' => '50000.00'], '100', null, 1000, 'bookTicker');
+        $this->assertTrue($buffer->add($dto));
+
+        $unpersisted = $buffer->drainAndRetry(function (QuoteDto $entry): bool {
+            throw new \RuntimeException('DB down');
+        });
+
+        $this->assertCount(1, $unpersisted);
+        // drainAndRetry emptied the buffer; the entry must be re-added to avoid loss.
+        $this->assertCount(0, $buffer->all());
+    }
+
+    // ==================== MySQL-Specific Consumer / Repository Integration Tests ====================
+
+    /**
+     * @group mysql
+     */
+    public function test_consumer_upsert_persists_to_market_quotes(): void
+    {
+        $this->skipIfNotMySQL();
+
+        $instrument = $this->createInstrument('BTCUSDT');
+
+        $repo = new QuoteRepository(DB::connection());
+        $repo->loadSymbolMap();
+
+        $buffer = new QuoteBuffer(100, 80);
+
+        $classifier = new DatabaseExceptionClassifier();
+
+        $consumer = $this->buildConsumer($repo, $buffer, $classifier);
+
+        $this->processSingleMessage($consumer, '{"stream":"btcusdt@bookTicker","data":{"s":"BTCUSDT","u":"100","b":"50000.00","B":"0.5","a":"50001.00","A":"0.3"}}', function ($instrumentId, QuoteDto $dto) use ($repo): bool {
+            return $repo->upsertQuote($instrumentId, $dto);
+        });
+
+        $row = DB::table('market_quotes')->where('instrument_id', $instrument->id)->first();
+        $this->assertNotNull($row);
+        $this->assertEquals('50000.0000000000', $row->bid_price);
+        $this->assertEquals('100', $row->bid_ask_update_id);
+    }
+
+    /**
+     * @group mysql
+     */
+    public function test_consumer_transient_db_exception_retains_in_buffer_mysql(): void
+    {
+        $this->skipIfNotMySQL();
+
+        $instrument = $this->createInstrument('BTCUSDT');
+
+        // Use a real repository but a classifier that marks everything transient.
+        $repo = new QuoteRepository(DB::connection());
+        $repo->loadSymbolMap();
+
+        $buffer = new QuoteBuffer(100, 80);
+
+        $classifier = new DatabaseExceptionClassifier();
+
+        $consumer = $this->buildConsumer($repo, $buffer, $classifier);
+
+        // First message with transient error → retained in buffer, not persisted.
+        $this->processSingleMessage($consumer, '{"stream":"btcusdt@bookTicker","data":{"s":"BTCUSDT","u":"100","b":"50000.00","B":"0.5","a":"50001.00","A":"0.3"}}', function () use ($repo): bool {
+            throw new QueryException(
+                'mysql',
+                'INSERT ...',
+                [],
+                $this->pdoException('08S01', 0)
+            );
+        });
+
+        $this->assertCount(1, $buffer->all());
+        $this->assertCount(0, DB::table('market_quotes')->where('instrument_id', $instrument->id)->get());
+    }
+
+    // ==================== Helpers ====================
+
+    private function buildConsumer(
+        QuoteRepository $repo,
+        QuoteBuffer $buffer,
+        DatabaseExceptionClassifier $classifier
+    ): BinanceWebSocketConsumer {
+        return new BinanceWebSocketConsumer($repo, $buffer, $this->mockWebSocketClient(), $classifier);
+    }
+
+    private function mockWebSocketClient(): BinanceWebSocketClient
+    {
+        return Mockery::mock(BinanceWebSocketClient::class);
+    }
+
+    /**
+     * Drive a single message through processMessage() via reflection so we can
+     * test exception handling / buffering logic directly without a real socket.
+     */
+    private function processSingleMessage(
+        BinanceWebSocketConsumer $consumer,
+        string $payload,
+        callable $onQuote
+    ): void {
+        $reflection = new \ReflectionClass($consumer);
+        $method = $reflection->getMethod('processMessage');
+        $method->setAccessible(true);
+        $method->invoke($consumer, $payload, $onQuote);
+    }
+
+    private function pdoException(string $sqlState, int $driverCode): PDOException
+    {
+        $pdoException = new PDOException('Simulated MySQL error', $driverCode);
+        $pdoException->errorInfo = [$sqlState, $driverCode, 'Simulated MySQL error message'];
+
+        return $pdoException;
+    }
+
+    // ==================== Shutdown Flush Tests (buffer-level) ====================
+
+    public function test_shutdown_flush_returns_unpersisted_for_failed_retries(): void
+    {
+        $buffer = new QuoteBuffer(100, 80);
+        $buffer->add(new QuoteDto('BTCUSDT', 'bid_ask', ['bid_price' => '50000.00'], '100', null, 1000, 'bookTicker'));
+        $buffer->add(new QuoteDto('ETHUSDT', 'bid_ask', ['bid_price' => '3000.00'], '200', null, 1000, 'bookTicker'));
+
+        $unpersisted = $buffer->drainAndRetry(function (QuoteDto $entry): bool {
+            // First entry persists (returns true), second throws (real failure).
+            if ($entry->symbol === 'ETHUSDT') {
+                throw new \RuntimeException('DB error');
+            }
+
+            return true;
+        });
+
+        $this->assertCount(1, $unpersisted);
+        $this->assertSame('ETHUSDT', $unpersisted[0]->symbol);
+    }
+
+    public function test_shutdown_flush_rejected_not_counted_as_unpersisted(): void
+    {
+        $buffer = new QuoteBuffer(100, 80);
+        $buffer->add(new QuoteDto('BTCUSDT', 'bid_ask', ['bid_price' => '50000.00'], '100', null, 1000, 'bookTicker'));
+
+        $unpersisted = $buffer->drainAndRetry(function (QuoteDto $entry): bool {
+            return false; // authoritative no-op — not data loss
+        });
+
+        $this->assertSame([], $unpersisted);
+        $this->assertCount(0, $buffer->all());
+    }
+
+    public function test_shutdown_flush_exception_entries_remain_unpersisted(): void
+    {
+        $buffer = new QuoteBuffer(100, 80);
+        $buffer->add(new QuoteDto('BTCUSDT', 'bid_ask', ['bid_price' => '50000.00'], '100', null, 1000, 'bookTicker'));
+
+        $unpersisted = $buffer->drainAndRetry(function (QuoteDto $entry): bool {
+            throw new \RuntimeException('DB error');
+        });
+
+        $this->assertCount(1, $unpersisted);
+        $this->assertSame('BTCUSDT', $unpersisted[0]->symbol);
+    }
+
+    // ==================== Ordering-Token Reload After Reconnect Tests ====================
+
+    /**
+     * @group mysql
+     */
+    public function test_reload_ordering_tokens_reflects_database_state(): void
+    {
+        $instrument = $this->createInstrument('BTCUSDT');
+
+        $repo = $this->makeRepository();
+
+        // First upsert writes token 100.
+        $dto1 = new QuoteDto(
+            symbol: 'BTCUSDT', quoteGroup: 'bid_ask',
+            fields: ['bid_price' => '50000.00', 'bid_quantity' => '0.5', 'ask_price' => '50001.00', 'ask_quantity' => '0.3'],
+            orderingToken: '100', eventTime: null, receiveTime: 1700000000000, source: 'bookTicker',
+        );
+        $this->assertTrue($repo->upsertQuote($instrument->id, $dto1));
+
+        // Simulate reconnect: fresh repository instance reloads tokens from DB.
+        $repo2 = $this->makeRepository();
+        $repo2->reloadOrderingTokens();
+
+        $this->assertTrue($repo2->isStale($instrument->id, 'bid_ask', '50'));
+        $this->assertFalse($repo2->isStale($instrument->id, 'bid_ask', '200'));
     }
 }

@@ -4,8 +4,7 @@ namespace App\Services\MarketData\Binance;
 
 use Amp\Cancellation;
 use Amp\Websocket\Client\WebsocketConnection;
-use Amp\Websocket\WebsocketMessage;
-use App\Models\Instrument;
+use App\Services\MarketData\DatabaseExceptionClassifier;
 use App\Services\MarketData\QuoteBuffer;
 use App\Services\MarketData\QuoteDto;
 use App\Services\MarketData\QuoteRepository;
@@ -28,6 +27,7 @@ class BinanceWebSocketConsumer
         private QuoteRepository $quoteRepository,
         private QuoteBuffer $quoteBuffer,
         private BinanceWebSocketClient $webSocketClient,
+        private DatabaseExceptionClassifier $exceptionClassifier,
     ) {
     }
 
@@ -47,8 +47,21 @@ class BinanceWebSocketConsumer
         ?Cancellation $cancellation = null,
     ): void {
         while (!$connection->isClosed()) {
-            if ($cancellation !== null && $cancellation->isSet()) {
+            if ($cancellation !== null && $cancellation->isRequested()) {
                 break;
+            }
+
+            // Backpressure: if the buffer is at the high water mark, stop
+            // accepting new market-data messages and retry retained updates
+            // once. If the buffer remains full after retrying, hard-fail rather
+            // than silently evicting valid buffered updates.
+            if ($this->quoteBuffer->atHighWaterMark()) {
+                $this->retryBufferedUpdates();
+                if ($this->quoteBuffer->atHighWaterMark()) {
+                    throw new \RuntimeException(
+                        'Buffer remains at high water mark after retry; refusing to accept new messages.'
+                    );
+                }
             }
 
             $message = $this->webSocketClient->receive($connection, $cancellation);
@@ -65,6 +78,29 @@ class BinanceWebSocketConsumer
 
             $payload = $this->webSocketClient->bufferText($message, $cancellation);
             $this->processMessage($payload, $onQuote);
+        }
+    }
+
+    /**
+     * Retry all buffered entries once during backpressure or shutdown. Entries
+     * that remain unpersisted are re-added to the buffer so they are never
+     * silently evicted.
+     *
+     * @return void
+     */
+    private function retryBufferedUpdates(): void
+    {
+        $unpersisted = $this->quoteBuffer->drainAndRetry(
+            fn (QuoteDto $entry): bool => $this->quoteRepository->upsertQuote(
+                $this->quoteRepository->instrumentId($entry->symbol) ?? 0,
+                $entry
+            )
+        );
+
+        // Re-add entries that remain unpersisted so they are not lost.
+        // The buffer was emptied by drain(), so re-adding cannot overflow.
+        foreach ($unpersisted as $entry) {
+            $this->quoteBuffer->add($entry);
         }
     }
 
@@ -138,20 +174,75 @@ class BinanceWebSocketConsumer
             return;
         }
 
-        $accepted = $onQuote($instrumentId, $dto);
+        try {
+            $accepted = $onQuote($instrumentId, $dto);
+        } catch (\Throwable $e) {
+            $classification = $this->exceptionClassifier->classify($e);
 
-        if (!$accepted) {
-            // Persistence failed or was rejected; buffer the entry for retry.
-            try {
-                $this->quoteBuffer->add($dto);
-            } catch (\Throwable $e) {
-                Log::error('Buffer overflow while retaining failed update.', [
+            if ($classification === DatabaseExceptionClassifier::RESULT_TRANSIENT) {
+                // Retain the latest valid quote for retry; do not break the
+                // receive loop for a transient database failure.
+                Log::warning('Transient database error retaining quote for retry.', [
                     'symbol' => $symbol,
                     'group' => $quoteGroup,
-                    'error' => $e->getMessage(),
+                    'class' => 'transient_db_error',
                 ]);
+
+                try {
+                    $this->quoteBuffer->add($dto);
+                } catch (\Throwable $be) {
+                    Log::error('Buffer overflow while retaining failed update.', [
+                        'symbol' => $symbol,
+                        'group' => $quoteGroup,
+                        'error' => $be->getMessage(),
+                    ]);
+                }
+
+                return;
             }
+
+            // Permanent database/SQL error: surface as fatal, log diagnostics
+            // without credentials or connection details, and break the loop.
+            Log::error('Permanent database error in quote ingestion.', [
+                'symbol' => $symbol,
+                'group' => $quoteGroup,
+                'class' => 'permanent_db_error',
+                'sql_state' => $this->extractSqlState($e),
+            ]);
+
+            throw $e;
         }
+
+        if (!$accepted) {
+            // Authoritative rejection/no-op (stale, equal, or NULL token).
+            // MySQL decided no change is needed — do not buffer for retry.
+            return;
+        }
+
+        // accepted === true: quote was persisted. Nothing to buffer.
+    }
+
+    /**
+     * Extract the SQLSTATE from a throwable for diagnostic logging only.
+     * Never includes connection details or credentials.
+     *
+     * @return string|null
+     */
+    private function extractSqlState(\Throwable $e): ?string
+    {
+        if ($e instanceof \Illuminate\Database\QueryException) {
+            return (string) $e->getCode();
+        }
+
+        $previous = $e->getPrevious();
+        while ($previous !== null) {
+            if ($previous instanceof \Illuminate\Database\QueryException) {
+                return (string) $previous->getCode();
+            }
+            $previous = $previous->getPrevious();
+        }
+
+        return null;
     }
 
     /**
