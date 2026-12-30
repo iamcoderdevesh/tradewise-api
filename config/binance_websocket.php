@@ -112,6 +112,20 @@ return [
     'buffer' => [
         'capacity' => (int) env('BINANCE_WS_BUFFER_CAPACITY', 100),
         'high_water_mark' => (int) env('BINANCE_WS_BUFFER_HIGH_WATER_MARK', 80),
+        'resume_threshold' => (int) env('BINANCE_WS_BUFFER_RESUME_THRESHOLD', 48),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Retry
+    |--------------------------------------------------------------------------
+    |
+    | Delay between buffer drain/retry attempts during backpressure.
+    |
+    */
+
+    'retry' => [
+        'delay_seconds' => (float) env('BINANCE_WS_RETRY_DELAY_SECONDS', 1.0),
     ],
 
     /*

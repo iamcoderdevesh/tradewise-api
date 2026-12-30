@@ -431,3 +431,19 @@ All blocking decisions resolved. Schema ready for migration generation.
   - Unit: `tests/Unit/QuoteResultTest.php`, `CircuitBreakerTest.php`, `BinanceRestQuoteClientTest.php`, `BinanceQuoteProviderTest.php` — 22 passing.
   - Feature (`@group mysql`): `tests/Feature/BinanceQuoteProviderTest.php` — 11 passing against `tradewise_test`.
 - **No migrations**, **no new tables**, **no Redis/queues**, **no live WebSocket startup**, **no order/balance/ledger logic modified**.
+
+### Phase 2D — Market Data Reliability Corrections — Completed 2026-12-29
+
+Reliability corrections applied to the Binance Spot WebSocket quote ingestion path before any live verification. No live Binance connection; no writes to the `tradewise` database; tests target `tradewise_test` only.
+
+- **Database exception classification** (`DatabaseExceptionClassifier.php`): `final` class classifies `QueryException` as `transient` or `permanent`. Transient: SQLSTATE `08S01`/`08003`/`08004`, or `HY000` with MySQL driver codes 2006/2013/1205/1213. Permanent: everything else.
+- **Consumer exception handling** (`BinanceWebSocketConsumer::processMessage()`): transient DB exceptions retain the latest valid quote in the buffer and continue reading; logical rejections (`upsertQuote === false`, stale/equal/NULL token) are NOT buffered; permanent DB errors are rethrown as fatal. Logs carry SQLSTATE only — no credentials or connection details.
+- **Quote buffer backpressure** (`QuoteBuffer.php`): `resumeThreshold` (default 60% of high water mark, min 1); `atHighWaterMark()`/`belowResumeThreshold()`/`canAccept()`; `drainAndRetry()` returns unpersisted entries after one pass. `add()` throws on hard capacity — **no silent eviction**. Coalescing keeps the higher ordering token per key; bid/ask and last-trade groups independent.
+- **Backpressure in message loop**: at high water mark, retry buffered updates once; if still full after retry, hard-fail rather than silently dropping. Pausing `receive()` does not interfere with AMPHP automatic server Ping→Pong handling (verified from installed source).
+- **Reconnection**: `QuoteRepository::reloadOrderingTokens()` called after every successful `connect()` so skip-stale tokens reflect current DB state. MySQL remains authoritative.
+- **Graceful shutdown** (`flushBufferOnShutdown()`): tracks `persisted`, `rejected` (authoritative no-op — not data loss), and `unpersisted` counters. Exits non-zero when valid buffered updates remain unpersisted.
+- **Config** (`config/binance_websocket.php`): added `buffer.resume_threshold` (default 48) and `retry.delay_seconds` (default 1.0).
+- **DI** (`AppServiceProvider.php`): bound `DatabaseExceptionClassifier` singleton; wired into consumer; passed resume threshold to `QuoteBuffer`.
+- **Tests**: Unit `DatabaseExceptionClassifierTest` — 13 passing. Feature (`@group mysql`): extended `BinanceWebSocketQuoteIngestionTest`. `DatabaseNameCheckTest` — read-only gate asserting `getDatabaseName() === 'tradewise_test'`. MySQL suite: **148/148 passed**. SQLite unit suite: **35/35 passed**.
+- **Known limitation**: If the database remains unavailable throughout the shutdown grace period, retained in-memory updates can be lost — delivery is not guaranteed because there is no durable message queue.
+

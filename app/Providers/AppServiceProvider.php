@@ -10,6 +10,7 @@ use App\Services\MarketData\Binance\BinanceRestQuoteClient;
 use App\Services\MarketData\Binance\BinanceWebSocketClient;
 use App\Services\MarketData\Binance\BinanceWebSocketConsumer;
 use App\Services\MarketData\CircuitBreaker;
+use App\Services\MarketData\DatabaseExceptionClassifier;
 use App\Services\MarketData\QuoteBuffer;
 use App\Services\MarketData\QuoteProviderInterface;
 use App\Services\MarketData\QuoteRepository;
@@ -54,7 +55,12 @@ class AppServiceProvider extends ServiceProvider
             return new QuoteBuffer(
                 $config['capacity'] ?? 100,
                 $config['high_water_mark'] ?? 80,
+                $config['resume_threshold'] ?? null,
             );
+        });
+
+        $this->app->singleton(DatabaseExceptionClassifier::class, function () {
+            return new DatabaseExceptionClassifier();
         });
 
         $this->app->singleton(WebsocketConnector::class, function () {
@@ -70,6 +76,7 @@ class AppServiceProvider extends ServiceProvider
                 $app->make(QuoteRepository::class),
                 $app->make(QuoteBuffer::class),
                 $app->make(BinanceWebSocketClient::class),
+                $app->make(DatabaseExceptionClassifier::class),
             );
         });
     }

@@ -10,15 +10,25 @@ class QuoteBuffer
     /**
      * @param int $capacity Maximum number of buffered entries.
      * @param int $highWaterMark Threshold at which backpressure is applied.
+     * @param int|null $resumeThreshold Threshold below which reading resumes.
+     *      Defaults to 60% of the high water mark (minimum 1).
      *
-     * @throws LogicException If high water mark exceeds capacity.
+     * @throws LogicException If high water mark exceeds capacity, or resume
+     *      threshold exceeds high water mark.
      */
     public function __construct(
         private int $capacity,
         private int $highWaterMark,
+        private ?int $resumeThreshold = null,
     ) {
         if ($this->highWaterMark > $this->capacity) {
             throw new LogicException('Buffer high water mark cannot exceed capacity.');
+        }
+
+        $this->resumeThreshold = $this->resumeThreshold ?? max(1, (int) floor($this->highWaterMark * 0.6));
+
+        if ($this->resumeThreshold > $this->highWaterMark) {
+            throw new LogicException('Buffer resume threshold cannot exceed high water mark.');
         }
     }
 
@@ -51,6 +61,30 @@ class QuoteBuffer
     public function atHighWaterMark(): bool
     {
         return $this->count() >= $this->highWaterMark;
+    }
+
+    /**
+     * Whether the buffer has fallen below the resume threshold (reads may resume).
+     */
+    public function belowResumeThreshold(): bool
+    {
+        return $this->count() < $this->resumeThreshold;
+    }
+
+    /**
+     * Whether the buffer can accept a new (non-coalescing) entry.
+     */
+    public function canAccept(): bool
+    {
+        return !$this->isFull();
+    }
+
+    /**
+     * Threshold below which reading resumes after backpressure.
+     */
+    public function getResumeThreshold(): int
+    {
+        return $this->resumeThreshold;
     }
 
     /**
@@ -122,6 +156,40 @@ class QuoteBuffer
         $entries = $this->entries;
         $this->entries = [];
         return \array_values($entries);
+    }
+
+    /**
+     * Drain all buffered entries, retry each through the given callable, and
+     * return the entries that remain unpersisted after one pass.
+     *
+     * A return value of `true` from the retry callable means persisted.
+     * A return value of `false` means an authoritative rejection (no-op) — not
+     * data loss, so the entry is dropped from the unpersisted set.
+     * An exception means the entry is retained as unpersisted.
+     *
+     * @param callable(QuoteDto): bool $retry Called for each drained entry.
+     * @return QuoteDto[] Entries that remain unpersisted after the retry pass.
+     */
+    public function drainAndRetry(callable $retry): array
+    {
+        $entries = $this->drain();
+        $unpersisted = [];
+
+        foreach ($entries as $entry) {
+            try {
+                $accepted = $retry($entry);
+            } catch (\Throwable) {
+                $unpersisted[] = $entry;
+                continue;
+            }
+
+            if (!$accepted) {
+                // Authoritative rejection/no-op — not data loss.
+                continue;
+            }
+        }
+
+        return $unpersisted;
     }
 
     /**

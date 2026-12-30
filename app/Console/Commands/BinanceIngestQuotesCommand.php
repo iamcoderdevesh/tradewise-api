@@ -5,10 +5,6 @@ namespace App\Console\Commands;
 use Amp\Cancellation;
 use Amp\SignalCancellation;
 use Amp\Websocket\Client\WebsocketConnection;
-use Amp\Websocket\Client\WebsocketHandshake;
-use App\Models\Instrument;
-use App\Models\MarketDataProvider;
-use App\Models\ProviderInstrumentMapping;
 use App\Services\MarketData\Binance\BinanceWebSocketClient;
 use App\Services\MarketData\Binance\BinanceWebSocketConsumer;
 use App\Services\MarketData\QuoteBuffer;
@@ -16,7 +12,6 @@ use App\Services\MarketData\QuoteDto;
 use App\Services\MarketData\QuoteRepository;
 use Illuminate\Console\Command;
 use Illuminate\Support\Str;
-use Revolt\EventLoop;
 
 class BinanceIngestQuotesCommand extends Command
 {
@@ -96,6 +91,11 @@ class BinanceIngestQuotesCommand extends Command
                 $connection = $this->webSocketClient->connect($streamUrl);
                 $this->info("Connected to Binance WebSocket (attempt {$attempt}).");
 
+                // Reload ordering tokens from the database after a successful
+                // reconnection so the skip-stale optimization reflects current
+                // DB state within this process. MySQL remains authoritative.
+                $this->quoteRepository->reloadOrderingTokens();
+
                 $this->runConnectionLoop($connection, $signalCancellation, $stopRequested);
 
                 if ($stopRequested) {
@@ -119,12 +119,17 @@ class BinanceIngestQuotesCommand extends Command
         }
 
         // Graceful shutdown: flush buffer during the grace period.
-        $this->flushBufferOnShutdown($config);
+        $flushResult = $this->flushBufferOnShutdown($config);
 
         if ($stopRequested) {
             $this->info('Shutdown complete.');
         } elseif ($attempt >= $maxAttempts) {
             $this->error('Maximum reconnection attempts reached. Exiting.');
+            $exitCode = Command::FAILURE;
+        }
+
+        // Exit non-zero if valid retained entries remain unpersisted.
+        if ($flushResult['unpersisted'] > 0) {
             $exitCode = Command::FAILURE;
         }
 
@@ -139,9 +144,9 @@ class BinanceIngestQuotesCommand extends Command
     private function loadInstruments(string $providerCode): array
     {
         $rows = \Illuminate\Support\Facades\DB::table('instruments as i')
-            ->join('provider_instrument_mappings as pim', 'pim.instrument_id', '=', 'i.id')
-            ->join('market_data_providers as mdp', 'mdp.id', '=', 'pim.market_data_provider_id')
-            ->join('markets as m', 'm.id', '=', 'i.market_id')
+            ->join('provider_instrument_mappings pim', 'pim.instrument_id', '=', 'i.id')
+            ->join('market_data_providers mdp', 'mdp.id', '=', 'pim.market_data_provider_id')
+            ->join('markets m', 'm.id', '=', 'i.market_id')
             ->where('mdp.code', $providerCode)
             ->where('m.code', 'SPOT')
             ->where('i.is_tradable', true)
@@ -206,44 +211,69 @@ class BinanceIngestQuotesCommand extends Command
     /**
      * Flush remaining buffer entries during shutdown grace period.
      *
-     * @return void
+     * @return array{persisted: int, rejected: int, unpersisted: int}
      */
-    private function flushBufferOnShutdown(array $config): void
+    private function flushBufferOnShutdown(array $config): array
     {
-        $entries = $this->quoteBuffer->drain();
-
-        if (empty($entries)) {
-            return;
-        }
-
         $graceSeconds = $config['shutdown']['grace_seconds'] ?? 30;
-        $this->info("Flushing " . count($entries) . " buffered quote(s) during shutdown grace period...");
 
         $deadline = microtime(true) + $graceSeconds;
         $persisted = 0;
+        $rejected = 0;
+        $unpersisted = 0;
 
-        foreach ($entries as $entry) {
-            if (microtime(true) >= $deadline) {
-                break;
-            }
+        $entries = $this->quoteBuffer->drain();
 
-            // Re-check symbol mapping (may have changed, but instrumentId is stable).
-            $instrumentId = $this->quoteRepository->instrumentId($entry->symbol);
-            if ($instrumentId === null) {
-                continue;
-            }
+        if (!empty($entries)) {
+            $this->info("Flushing " . count($entries) . " buffered quote(s) during shutdown grace period...");
 
-            $accepted = $this->quoteRepository->upsertQuote($instrumentId, $entry);
-            if ($accepted) {
-                $persisted++;
+            foreach ($entries as $entry) {
+                if (microtime(true) >= $deadline) {
+                    break;
+                }
+
+                $instrumentId = $this->quoteRepository->instrumentId($entry->symbol);
+                if ($instrumentId === null) {
+                    $unpersisted++;
+                    continue;
+                }
+
+                try {
+                    $accepted = $this->quoteRepository->upsertQuote($instrumentId, $entry);
+                    if ($accepted) {
+                        $persisted++;
+                    } else {
+                        // Authoritative rejection/no-op — not data loss.
+                        $rejected++;
+                    }
+                } catch (\Throwable) {
+                    $unpersisted++;
+                }
             }
         }
 
-        $remaining = count($entries) - $persisted;
+        $remaining = count($entries) - $persisted - $rejected;
         if ($remaining > 0) {
+            // Entries remaining because the deadline elapsed or were counted
+            // as unpersisted during iteration.
             $this->warn("Shutdown grace period elapsed. {$remaining} quote(s) not persisted.");
         } else {
             $this->info("All buffered quotes persisted during shutdown.");
         }
+
+        $this->info(
+            sprintf(
+                'Shutdown flush complete: %d persisted, %d rejected (no-op), %d unpersisted.',
+                $persisted,
+                $rejected,
+                $unpersisted
+            )
+        );
+
+        return [
+            'persisted' => $persisted,
+            'rejected' => $rejected,
+            'unpersisted' => $unpersisted,
+        ];
     }
 }
